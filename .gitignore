@@ -21,12 +21,13 @@ results/
 outputs/
 plots/
 tmp/
-simulation/
-weather_data/
 
 # Generated map data
 cases/**/map/depth_grid.csv
 config/**/map*/depth_grid.csv
+
+# Oversized local weather data
+/weather_data/sept-ile-grande-entree/currents.nc
 
 
 *.png
