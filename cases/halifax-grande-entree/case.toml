@@ -6,6 +6,7 @@ dimensions = "both"
 new_ship = true
 new_weather = true
 solver_verbose = false
+solve_time_limit_hours = 12
 unit_commitment = false
 ordered_sets = true
 
@@ -31,15 +32,15 @@ name = "jan01"
 departure_date = "2025-01-01"
 weather_variant = "jan01"
 
-[[scenario]]
-name = "mar01"
-departure_date = "2025-03-01"
-weather_variant = "mar01"
+#[[scenario]]
+#name = "mar01"
+#departure_date = "2025-03-01"
+#weather_variant = "mar01"
 
-[[scenario]]
-name = "jul01"
-departure_date = "2025-07-01"
-weather_variant = "jul01"
+#[[scenario]]
+#name = "jul01"
+#departure_date = "2025-07-01"
+#weather_variant = "jul01"
 
 [[scenario]]
 name = "sep01"

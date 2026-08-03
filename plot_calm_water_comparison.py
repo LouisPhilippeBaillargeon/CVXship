@@ -8,6 +8,7 @@ import numpy as np
 from lib.load_params import load_ship
 from lib.models import CalmWaterModel, FitRange
 from lib.paths import PLOTS
+from lib.plotting import PLOT_TEXT_SIZE_CHOICES
 
 
 MIN_SPEED_MPS = 0.0
@@ -60,9 +61,9 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--text_size",
         "--text-size",
-        choices=["default", "big"],
-        default="default",
-        help="Use default IEEE text sizing, or 'big' to keep the presentation-sized text.",
+        choices=PLOT_TEXT_SIZE_CHOICES,
+        default="small",
+        help="Use small paper text sizing, default run text sizing, or 'big' presentation-sized text.",
     )
     parser.add_argument(
         "--BIG",

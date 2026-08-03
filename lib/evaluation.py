@@ -795,6 +795,69 @@ def build_evaluation_segment_records(
     }
 
 
+TRANSITION_TIMING_WARNING_THRESHOLD = 0.25
+
+
+def _fixed_path_transition_fractions(
+    path_distance,
+    waypoints,
+    *,
+    set_selection=None,
+    eps=1e-9,
+):
+    path_distance = np.asarray(path_distance, dtype=float).reshape(-1)
+    waypoints = np.asarray(waypoints, dtype=float)
+    segment_lengths = np.linalg.norm(waypoints[1:] - waypoints[:-1], axis=1)
+    D_breaks = np.concatenate([[0.0], np.cumsum(segment_lengths)])
+    if path_distance.size < 2 or D_breaks.size <= 2:
+        return []
+
+    node_sets = None
+    if set_selection is not None:
+        node_sets = np.argmax(np.asarray(set_selection, dtype=float), axis=1)
+
+    out = []
+    for t, (d_start, d_end) in enumerate(zip(path_distance[:-1], path_distance[1:])):
+        if node_sets is not None and t + 1 < node_sets.size and node_sets[t] == node_sets[t + 1]:
+            continue
+
+        total_d = float(d_end - d_start)
+        if total_d <= eps:
+            continue
+
+        for boundary in D_breaks[1:-1]:
+            if d_start - eps <= boundary <= d_end + eps:
+                frac = float((boundary - d_start) / total_d)
+                out.append((t, float(np.clip(frac, 0.0, 1.0))))
+                break
+    return out
+
+
+def _crossing_point_transition_fractions(
+    ship_pos,
+    crossing_point,
+    set_selection,
+    *,
+    eps=1e-9,
+):
+    ship_pos = np.asarray(ship_pos, dtype=float)
+    crossing_point = np.asarray(crossing_point, dtype=float)
+    node_sets = np.argmax(np.asarray(set_selection, dtype=float), axis=1)
+    out = []
+
+    for t in range(min(crossing_point.shape[0], node_sets.size - 1)):
+        if node_sets[t] == node_sets[t + 1]:
+            continue
+
+        d0 = float(np.linalg.norm(crossing_point[t] - ship_pos[t]))
+        d1 = float(np.linalg.norm(ship_pos[t + 1] - crossing_point[t]))
+        total_d = d0 + d1
+        if total_d <= eps:
+            continue
+        out.append((t, float(np.clip(d0 / total_d, 0.0, 1.0))))
+    return out
+
+
 def compute_non_convex_cost_all_timesteps_nc_interpolated(
     runner,
     eps=1e-9,
@@ -1287,6 +1350,66 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
         if amount > rec["max_amount"]:
             rec["message"] = message
             rec["max_amount"] = amount
+
+    def _source_optimizer_name():
+        return str(getattr(sol, "first_stage_optimizer", "") or type(runner).__name__)
+
+    def _record_transition_timing_model_warnings():
+        source = _source_optimizer_name()
+        warning_key = "transition_timing_model_mismatch"
+        threshold = TRANSITION_TIMING_WARNING_THRESHOLD
+
+        if source in {"FixedPathSpaceTimeSpeedPowerOptimizer", "FiPSPo-ST"}:
+            path_distance = getattr(sol, "path_distance", None)
+            waypoints = getattr(sol, "fixed_path_waypoints", None)
+            if path_distance is None or waypoints is None:
+                return
+            fractions = _fixed_path_transition_fractions(
+                path_distance,
+                waypoints,
+                set_selection=set_selection_mat,
+                eps=eps,
+            )
+            for t, frac in fractions:
+                deviation = abs(frac - 0.5)
+                if deviation > threshold:
+                    _record_message(
+                        route_validation_warnings,
+                        warning_key,
+                        (
+                            "FiPSPo-ST transition model uses a 50/50 adjacent-segment "
+                            f"blend, but evaluated timestep {t} crosses the waypoint "
+                            f"at fraction {frac:.3f} of the timestep distance."
+                        ),
+                        deviation,
+                    )
+
+        if source in {"JointPathContinuousSpeedPowerOptimizer", "JoPSPo-C"}:
+            crossing_point = getattr(sol, "crossing_point", None)
+            if crossing_point is None:
+                return
+            fractions = _crossing_point_transition_fractions(
+                sol.ship_pos,
+                crossing_point,
+                set_selection_mat,
+                eps=eps,
+            )
+            for t, frac in fractions:
+                deviation = abs(frac - 0.5)
+                if deviation > threshold:
+                    _record_message(
+                        route_validation_warnings,
+                        warning_key,
+                        (
+                            "JoPSPo-C transition relaxation uses aggregate/half-step "
+                            f"transition physics, but evaluated timestep {t} crosses "
+                            f"the set boundary at fraction {frac:.3f} of the timestep "
+                            "distance."
+                        ),
+                        deviation,
+                    )
+
+    _record_transition_timing_model_warnings()
 
     def _shore_command_limit(t):
         if mask_sail[t]:
@@ -1829,6 +1952,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
         step_distance=step_distance,
         segment_dt_h=segment_dt_h,
         timestep_dt_h=dt_vec,
+        time_origin_datetime=getattr(sol, "time_origin_datetime", None),
         interval_port_idx=interval_port_idx_eval,
         solar_power_available=solar_power_available,
         solar_curtailment=solar_curtailment,

@@ -10,8 +10,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
-from lib.load_params import load_map
+from lib.load_params import load_itinerary, load_map
 from lib.optimizer_names import canonicalize_optimizer_label
 from lib.paths import RESULTS
 from lib.plotting import plot_solutions
@@ -361,6 +362,93 @@ def _load_selected_solutions(
     return solutions, labels
 
 
+def _load_run_manifest(run_dir: Path) -> dict[str, Any]:
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.exists():
+        return {}
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _valid_weather_override_metadata(weather_override: Any) -> bool:
+    return (
+        isinstance(weather_override, dict)
+        and bool(weather_override.get("enabled", True))
+        and bool(weather_override.get("start"))
+        and bool(weather_override.get("end"))
+    )
+
+
+def _load_weather_override_for_run(run_dir: Path) -> dict[str, Any] | None:
+    manifest = _load_run_manifest(run_dir)
+    weather_override = manifest.get("weather_override")
+    if _valid_weather_override_metadata(weather_override):
+        return weather_override
+
+    options = manifest.get("options")
+    if isinstance(options, dict):
+        weather_override = options.get("weather_override")
+        if _valid_weather_override_metadata(weather_override):
+            return weather_override
+
+    return None
+
+
+def _load_time_origin_for_run(run_dir: Path, map_obj=None) -> str | None:
+    inputs_dir = run_dir / "inputs"
+    if not inputs_dir.exists():
+        return None
+
+    try:
+        local_map = map_obj if map_obj is not None else load_map(case_dir=inputs_dir)
+        manifest = _load_run_manifest(run_dir)
+        itinerary = load_itinerary(
+            local_map,
+            case_dir=inputs_dir,
+            scenario=manifest.get("scenario"),
+        )
+    except Exception:
+        return None
+
+    time_points = getattr(itinerary, "time_points", None)
+    if time_points is not None and len(time_points) > 0:
+        return pd.Timestamp(time_points[0]).isoformat()
+
+    transits = getattr(itinerary, "transits", None)
+    if transits:
+        return pd.Timestamp(transits[0].arrival_datetime).isoformat()
+
+    return None
+
+
+def _attach_missing_time_origin(solutions: list[Any], time_origin_datetime: str | None) -> None:
+    if not time_origin_datetime:
+        return
+
+    for sol in solutions:
+        if not getattr(sol, "time_origin_datetime", None):
+            setattr(sol, "time_origin_datetime", time_origin_datetime)
+
+
+def _attach_missing_weather_override(
+    solutions: list[Any],
+    weather_override: dict[str, Any] | None,
+) -> None:
+    if not _valid_weather_override_metadata(weather_override):
+        return
+
+    for sol in solutions:
+        if not getattr(sol, "weather_override", None):
+            try:
+                setattr(sol, "weather_override", weather_override)
+            except (AttributeError, TypeError):
+                pass
+
+
 def _load_map_for_run(run_dir: Path, *, disabled: bool):
     if disabled:
         return None
@@ -396,6 +484,14 @@ def main(argv=None) -> int:
     subfolder = args.subfolder or _default_subfolder(indexes)
     output_dir = output_root / subfolder
     map_obj = _load_map_for_run(run_dir, disabled=args.no_map)
+    _attach_missing_time_origin(
+        solutions,
+        _load_time_origin_for_run(run_dir, map_obj=map_obj),
+    )
+    _attach_missing_weather_override(
+        solutions,
+        _load_weather_override_for_run(run_dir),
+    )
 
     print(f"[PLOT] Plotting indexes: {' '.join(str(index) for index in indexes)}")
     plot_solutions(

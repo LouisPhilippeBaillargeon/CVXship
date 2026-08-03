@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from lib.load_params import load_itinerary, load_map, load_ship, load_states
-from lib.models import FitRange, PropulsionModel, BaseWindModel, WindModel1D, WindModelTransition1D, WindModel2D, WindModelPathAligned2D, GeneratorModel, CalmWaterModel, save_obj, load_obj
+from lib.models import FitRange, PropulsionModel, BaseWindModel, WindModel1D, WindModel2D, WindModelPathAligned2D, GeneratorModel, CalmWaterModel, save_obj, load_obj
 from lib.plotting import (
     normalize_plot_text_size,
     plot_iteration_objective,
@@ -26,12 +26,11 @@ from lib.weather_override import (
     load_weather_override_from_toml,
 )
 from lib.optimizers import (
-    FixedPathPathAveragedSpeedEnergyOptimizer,
-    FixedPathSmoothInterpolatedSpeedEnergyOptimizer,
-    FixedPathSpaceTimeSpeedEnergyOptimizer,
-    FixedPathTrajectoryIndexedSpeedEnergyOptimizer,
-    JointPathContinuousSpeedEnergyOptimizer,
-    JointPathDiscreteSpeedEnergyOptimizer,
+    FixedPathSpatiallyAveragedSpeedPowerOptimizer,
+    FixedPathSpaceTimeSpeedPowerOptimizer,
+    FixedPathTrajectoryIndexedSpeedPowerOptimizer,
+    JointPathContinuousSpeedPowerOptimizer,
+    JointPathDiscreteSpeedPowerOptimizer,
     ShortestPath,
     ShortestPathConstantSpeedController,
     SavedPath,
@@ -39,14 +38,12 @@ from lib.optimizers import (
 from lib.greedy import GreedyEnergyDispatchController
 from lib.optimizer_names import (
     ALL_OPTIMIZERS,
-    FIPSE_PA,
-    FIPSE_ST,
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
+    FIPSPO_SA,
+    FIPSPO_ST,
+    FIPSPO_TI,
     GREEDY,
-    JOPSE_C_DEPARTURE,
-    JOPSE_C_TRANSITION,
-    JOPSE_D,
+    JOPSPO_C,
+    JOPSPO_D,
     SELECTABLE_OPTIMIZER_IDS,
     SPACS,
     normalize_optimizer_id,
@@ -55,7 +52,7 @@ from lib.optimizer_names import (
 )
 from lib.utils import point_in_sets, dx_dy_km, classify_timesteps, _assert_finite
 from lib.evaluation import compute_non_convex_cost_all_timesteps_nc_interpolated
-from lib.weather_interpolation import build_transition_weather_inputs, prepare_nc_interp_source
+from lib.weather_interpolation import prepare_nc_interp_source
 from lib.debug_diagnostics import clear_debug_reports, print_debug_report
 from lib import logging_utils as log
 from lib.experiment import (
@@ -79,7 +76,6 @@ new_ship = True
 dimensions = "both"  # "1D", "2D" or "both"
 solver_verbose = True
 unit_commitment = False
-run_jopse_c_transition_weather = False
 
 FIT_RANGE_FACTOR_DEFAULTS = {
     "lower_speed_factor": 0.85,
@@ -107,8 +103,7 @@ FIT_RANGE_FACTOR_ALIASES = {
     "upper_prop_power_scaler": "upper_prop_factor",
 }
 
-FIPSE_TI_ITERATIONS_DEFAULT = 5
-FIPSE_TI_SMOOTH_SAMPLE_COUNT_DEFAULT = 5
+FIPSPO_TI_ITERATIONS_DEFAULT = 5
 
 FIT_ERROR_REPORT_COLUMNS = (
     "model",
@@ -213,43 +208,21 @@ def _run_bool_option(toml_options, keys, default):
     return bool(default)
 
 
-def _fipse_ti_iteration_count(toml_options):
+def _fipspo_ti_iteration_count(toml_options):
     raw_value = dict(toml_options or {}).get(
-        "fipse_ti_iterations",
-        FIPSE_TI_ITERATIONS_DEFAULT,
+        "fipspo_ti_iterations",
+        FIPSPO_TI_ITERATIONS_DEFAULT,
     )
     if isinstance(raw_value, bool):
-        raise ValueError("[run].fipse_ti_iterations must be a positive integer.")
+        raise ValueError("[run].fipspo_ti_iterations must be a positive integer.")
     try:
         value = int(raw_value)
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            "[run].fipse_ti_iterations must be a positive integer."
+            "[run].fipspo_ti_iterations must be a positive integer."
         ) from exc
     if value < 1:
-        raise ValueError("[run].fipse_ti_iterations must be at least 1.")
-    return value
-
-
-def _fipse_ti_smooth_sample_count(toml_options):
-    raw_value = dict(toml_options or {}).get(
-        "fipse_ti_smooth_sample_count",
-        FIPSE_TI_SMOOTH_SAMPLE_COUNT_DEFAULT,
-    )
-    if isinstance(raw_value, bool):
-        raise ValueError(
-            "[run].fipse_ti_smooth_sample_count must be a positive odd integer."
-        )
-    try:
-        value = int(raw_value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "[run].fipse_ti_smooth_sample_count must be a positive odd integer."
-        ) from exc
-    if value < 1 or value % 2 == 0:
-        raise ValueError(
-            "[run].fipse_ti_smooth_sample_count must be a positive odd integer."
-        )
+        raise ValueError("[run].fipspo_ti_iterations must be at least 1.")
     return value
 
 
@@ -316,9 +289,9 @@ def _path_candidate_key(generator):
 
 
 def _fixed_path_optimizer_ids_for_dimensions(resolved_dimensions):
-    keys = [SPACS, GREEDY, FIPSE_TI, FIPSE_TI_SMOOTH]
+    keys = [SPACS, GREEDY, FIPSPO_TI]
     if resolved_dimensions in ("1D", "both"):
-        keys.extend([FIPSE_PA, FIPSE_ST])
+        keys.extend([FIPSPO_SA, FIPSPO_ST])
     return keys
 
 
@@ -460,7 +433,7 @@ def _format_result_table(summary_rows):
         return ["[RESULTS] No solution summaries were written."]
 
     header = (
-        f"{'path generation':<16s} {'speed-energy':<28s} "
+        f"{'path generation':<16s} {'speed-power':<28s} "
         f"{'path_s':>10s} {'cost':>14s} {'solve_s':>10s} "
         f"{'zone_bins':>9s} {'valid':>8s} {'solver':>18s} "
         f"{'warns':>7s} {'errors':>7s}"
@@ -475,7 +448,7 @@ def _format_result_table(summary_rows):
         label = str(
             _row_value(
                 row,
-                "speed_energy",
+                "speed_power",
                 _row_value(row, "label", _row_value(row, "key", "")),
             )
         )[:28]
@@ -597,7 +570,7 @@ def _run_relative_path(run_context, path):
         return str(path)
 
 
-def _write_fipse_ti_iteration_diagnostics(run_context, optimizer_key, iteration_records):
+def _write_fipspo_ti_iteration_diagnostics(run_context, optimizer_key, iteration_records):
     diagnostics_dir = run_context.run_dir / "diagnostics"
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
     path = diagnostics_dir / f"{optimizer_key}_iterations.csv"
@@ -624,7 +597,7 @@ def _write_fipse_ti_iteration_diagnostics(run_context, optimizer_key, iteration_
     return path
 
 
-def _plot_fipse_ti_iteration_diagnostics(
+def _plot_fipspo_ti_iteration_diagnostics(
     run_context,
     optimizer_key,
     iteration_records,
@@ -783,25 +756,19 @@ def _resolve_optimizer_plan(args, run_toml_options):
     selected_optimizer = _normalize_optimizer_selection(
         _option(args.optimizer, run_toml_options, "optimizer", None)
     )
-    transition_weather = _run_bool_option(
-        run_toml_options,
-        ("run_jopse_c_transition_weather", "run_jpcse_transit_wind"),
-        run_jopse_c_transition_weather,
-    )
     if selected_optimizer is not None:
-        if selected_optimizer in {FIPSE_TI, FIPSE_TI_SMOOTH, FIPSE_PA, FIPSE_ST}:
+        if selected_optimizer in {FIPSPO_TI, FIPSPO_SA, FIPSPO_ST}:
             resolved_dimensions = "1D"
-        elif selected_optimizer == JOPSE_D:
+        elif selected_optimizer == JOPSPO_D:
             resolved_dimensions = "2D"
         else:
             resolved_dimensions = "both"
-        transition_weather = selected_optimizer == JOPSE_C_TRANSITION
 
-    return selected_optimizer, resolved_dimensions, transition_weather
+    return selected_optimizer, resolved_dimensions
 
 
 def _expected_optimizer_keys(args, run_toml_options):
-    selected_optimizer, resolved_dimensions, transition_weather = _resolve_optimizer_plan(
+    selected_optimizer, resolved_dimensions = _resolve_optimizer_plan(
         args,
         run_toml_options,
     )
@@ -818,8 +785,8 @@ def _expected_optimizer_keys(args, run_toml_options):
     if selected_optimizer is None:
         fixed_optimizer_ids = _fixed_path_optimizer_ids_for_dimensions(resolved_dimensions)
     else:
-        fixed_optimizer_ids = [SPACS, GREEDY, FIPSE_TI, FIPSE_TI_SMOOTH]
-        if selected_optimizer in {FIPSE_PA, FIPSE_ST} and selected_optimizer not in fixed_optimizer_ids:
+        fixed_optimizer_ids = [SPACS, GREEDY, FIPSPO_TI]
+        if selected_optimizer in {FIPSPO_SA, FIPSPO_ST} and selected_optimizer not in fixed_optimizer_ids:
             fixed_optimizer_ids.append(selected_optimizer)
     keys = []
     for generator in fixed_path_generators:
@@ -830,18 +797,16 @@ def _expected_optimizer_keys(args, run_toml_options):
             )
 
     if selected_optimizer is not None:
-        if selected_optimizer in {SPACS, GREEDY, FIPSE_TI, FIPSE_TI_SMOOTH, FIPSE_PA, FIPSE_ST}:
+        if selected_optimizer in {SPACS, GREEDY, FIPSPO_TI, FIPSPO_SA, FIPSPO_ST}:
             return keys
         if selected_optimizer not in keys:
             keys.append(selected_optimizer)
         return keys
 
     if resolved_dimensions in ("2D", "both"):
-        keys.append(JOPSE_D)
+        keys.append(JOPSPO_D)
     if resolved_dimensions == "both":
-        if transition_weather:
-            keys.append(JOPSE_C_TRANSITION)
-        keys.append(JOPSE_C_DEPARTURE)
+        keys.append(JOPSPO_C)
     return keys
 
 
@@ -1060,22 +1025,17 @@ if __name__ == "__main__":
         _option(args.optimizer, run_toml_options, "optimizer", None)
     )
     solver_verbose = bool(_option(args.solver_verbose, run_toml_options, "solver_verbose", solver_verbose))
+    solve_time_limit_seconds = log.solve_time_limit_seconds_from_options(run_toml_options)
+    log.set_solve_time_limit_seconds(solve_time_limit_seconds)
     unit_commitment = bool(run_toml_options.get("unit_commitment", unit_commitment))
-    fipse_ti_iterations = _fipse_ti_iteration_count(run_toml_options)
-    fipse_ti_smooth_sample_count = _fipse_ti_smooth_sample_count(run_toml_options)
-    run_jopse_c_transition_weather = _run_bool_option(
-        run_toml_options,
-        ("run_jopse_c_transition_weather", "run_jpcse_transit_wind"),
-        run_jopse_c_transition_weather,
-    )
+    fipspo_ti_iterations = _fipspo_ti_iteration_count(run_toml_options)
     if selected_optimizer is not None:
-        if selected_optimizer in {FIPSE_TI, FIPSE_TI_SMOOTH, FIPSE_PA, FIPSE_ST}:
+        if selected_optimizer in {FIPSPO_TI, FIPSPO_SA, FIPSPO_ST}:
             dimensions = "1D"
-        elif selected_optimizer == JOPSE_D:
+        elif selected_optimizer == JOPSPO_D:
             dimensions = "2D"
         else:
             dimensions = "both"
-        run_jopse_c_transition_weather = selected_optimizer == JOPSE_C_TRANSITION
     ordered_sets = _run_bool_option(
         run_toml_options,
         ("ordered_sets",),
@@ -1107,11 +1067,10 @@ if __name__ == "__main__":
         "new_ship": new_ship,
         "new_weather": new_weather,
         "solver_verbose": solver_verbose,
+        "solve_time_limit_seconds": solve_time_limit_seconds,
         "unit_commitment": unit_commitment,
-        "fipse_ti_iterations": fipse_ti_iterations,
-        "fipse_ti_smooth_sample_count": fipse_ti_smooth_sample_count,
+        "fipspo_ti_iterations": fipspo_ti_iterations,
         "optimizer": selected_optimizer,
-        "run_jopse_c_transition_weather": run_jopse_c_transition_weather,
         "ordered_sets": ordered_sets,
         "path_generator": path_generator,
         "path_solution_json": str(path_solution_json) if path_solution_json is not None else None,
@@ -1162,22 +1121,39 @@ if __name__ == "__main__":
     log.progress("[RUN] case=%s", run_context.case_name)
     log.progress("[RUN] results=%s", run_context.run_dir)
     log.progress("[RUN] cache=%s", run_context.cache_dir)
+    if solve_time_limit_seconds is not None:
+        log.progress("[RUN] CVXPY solve time limit=%.0f seconds", solve_time_limit_seconds)
 
     WIND_MODEL_1D = run_context.cache_path("wind_model_1d")
-    if run_jopse_c_transition_weather:
-        WIND_MODEL_TRANSITION_1D = run_context.cache_path("wind_model_transition_1d")
     WIND_MODEL_2D = run_context.cache_path("wind_model_2d")
     WIND_MODEL_PATH_ALIGNED_2D = run_context.cache_path("wind_model_path_aligned_2d")
     PROPULSION_MODEL = run_context.cache_path("propulsion_model")
     CALM_MODEL = run_context.cache_path("calm_model")
 
-    def maybe_plot_solutions(*plot_args, **plot_kwargs):
+    def attach_run_weather_override_for_plot(solutions):
+        weather_override = getattr(run_context, "weather_override", None)
+        if weather_override is None:
+            return
+        try:
+            iterable = list(solutions)
+        except TypeError:
+            iterable = [solutions]
+        for sol in iterable:
+            if sol is None:
+                continue
+            try:
+                setattr(sol, "weather_override", weather_override)
+            except (AttributeError, TypeError):
+                pass
+
+    def maybe_plot_solutions(solutions, *plot_args, **plot_kwargs):
         if not save_plots:
             return None
+        attach_run_weather_override_for_plot(solutions)
         plot_kwargs["output_root"] = run_context.plots_dir
         plot_kwargs.setdefault("show", show_plots)
         plot_kwargs.setdefault("text_size", plot_text_size)
-        return plot_solutions(*plot_args, **plot_kwargs)
+        return plot_solutions(solutions, *plot_args, **plot_kwargs)
 
     def maybe_plot_sets_and_points(*plot_args, **plot_kwargs):
         if not save_plots:
@@ -1475,13 +1451,11 @@ if __name__ == "__main__":
     # ============================================================
     spacs_label = optimizer_display_label(SPACS)
     greedy_label = optimizer_display_label(GREEDY)
-    fipse_ti_label = optimizer_display_label(FIPSE_TI)
-    fipse_ti_smooth_label = optimizer_display_label(FIPSE_TI_SMOOTH)
-    fipse_pa_label = optimizer_display_label(FIPSE_PA)
-    fipse_st_label = optimizer_display_label(FIPSE_ST)
-    jopse_d_label = optimizer_display_label(JOPSE_D)
-    jopse_c_departure_label = optimizer_display_label(JOPSE_C_DEPARTURE)
-    jopse_c_transition_label = optimizer_display_label(JOPSE_C_TRANSITION)
+    fipspo_ti_label = optimizer_display_label(FIPSPO_TI)
+    fipspo_sa_label = optimizer_display_label(FIPSPO_SA)
+    fipspo_st_label = optimizer_display_label(FIPSPO_ST)
+    jopspo_d_label = optimizer_display_label(JOPSPO_D)
+    jopspo_c_label = optimizer_display_label(JOPSPO_C)
 
     log.progress("[RUN] Starting %s baseline", spacs_label)
     spacs = ShortestPathConstantSpeedController(
@@ -1561,17 +1535,6 @@ if __name__ == "__main__":
         ordered_sets=True,
         fit_plot_diagnostics_schema=1,
     )
-    if run_jopse_c_transition_weather:
-        wind_model_transition_1d_metadata = _cache_metadata(
-            run_context,
-            fit_range,
-            "wind_model_transition_1d",
-            case_inputs=cache_case_inputs,
-            weather_files=cache_weather_files,
-            route_directions=bool(ordered_sets),
-            transition_weather_schema=2,
-            fit_plot_diagnostics_schema=1,
-        )
 
     if new_ship:
         log.progress("[RUN] Starting ship model fitting")
@@ -1666,32 +1629,6 @@ if __name__ == "__main__":
                 )
                 save_obj(WIND_MODEL_2D, set_wind_model_2D, metadata=wind_model_2d_metadata)
 
-        if dimensions == "both" and run_jopse_c_transition_weather:
-            transition_weather = build_transition_weather_inputs(
-                nc_sources,
-                map,
-                itinerary,
-                states,
-                path.sol.set_sequence,
-                path.sol.waypoints,
-                fit_points=3,
-                diagnostic_points=9,
-                use_route_directions=ordered_sets,
-                print_diagnostics=True,
-            )
-            wind_model_transition_1D = WindModelTransition1D(ship, fit_range)
-            wind_model_transition_1D.fit_convex_models(
-                transition_weather["wind_x"],
-                transition_weather["wind_y"],
-                transition_weather["course_angles"],
-                transition_weather["valid_pairs"],
-                diagnostic_wind_samples=transition_weather["diagnostic_wind_samples"],
-            )
-            save_obj(
-                WIND_MODEL_TRANSITION_1D,
-                wind_model_transition_1D,
-                metadata=wind_model_transition_1d_metadata,
-            )
         end = time.time()
         log.debug("Weather model fit took %.3f seconds", end - start)
 
@@ -1707,11 +1644,6 @@ if __name__ == "__main__":
                 )
             else:
                 set_wind_model_2D = load_obj(WIND_MODEL_2D, expected_metadata=wind_model_2d_metadata)
-        if dimensions == "both" and run_jopse_c_transition_weather:
-            wind_model_transition_1D = load_obj(
-                WIND_MODEL_TRANSITION_1D,
-                expected_metadata=wind_model_transition_1d_metadata,
-            )
         log.debug("Saved weather model loaded")
 
     if dimensions in ("1D", "both"):
@@ -1741,20 +1673,6 @@ if __name__ == "__main__":
             f"wind_fit_best_abs_error_{wind_fit_suffix}",
         )
 
-    if dimensions == "both" and run_jopse_c_transition_weather:
-        maybe_plot_wind_fit(
-            wind_model_transition_1D,
-            "worst",
-            "wind_fit_worst_abs_error_transition_1d",
-            plot_type="lineplot",
-        )
-        maybe_plot_wind_fit(
-            wind_model_transition_1D,
-            "best",
-            "wind_fit_best_abs_error_transition_1d",
-            plot_type="lineplot",
-        )
-
     fit_report_models = [("PropulsionModel", propulsion_model)]
     if dimensions in ("1D", "both"):
         fit_report_models.append(("WindModel1D", wind_model_1D))
@@ -1765,8 +1683,6 @@ if __name__ == "__main__":
                 set_wind_model_2D,
             )
         )
-    if dimensions == "both" and run_jopse_c_transition_weather:
-        fit_report_models.append(("WindModelTransition1D", wind_model_transition_1D))
     _write_fit_error_report(run_context, fit_report_models)
 
     spacs.wind_model = base_wind_model
@@ -1967,15 +1883,15 @@ if __name__ == "__main__":
             log.progress(
                 "[RUN] Starting %s iterative optimization (%d total solve(s))",
                 log_label,
-                fipse_ti_iterations,
+                fipspo_ti_iterations,
             )
 
             previous_path_distance = None
             total_solve_time = 0.0
             iteration_records = []
-            for iteration in range(1, fipse_ti_iterations + 1):
+            for iteration in range(1, fipspo_ti_iterations + 1):
                 iteration_label = (
-                    f"{log_label} iteration {iteration}/{fipse_ti_iterations}"
+                    f"{log_label} iteration {iteration}/{fipspo_ti_iterations}"
                 )
                 log.progress("[RUN] Starting %s", iteration_label)
                 ok = runner.optimize(
@@ -2073,12 +1989,12 @@ if __name__ == "__main__":
             if best_record is not None:
                 best_record["selected_best"] = True
 
-            diagnostics_csv = _write_fipse_ti_iteration_diagnostics(
+            diagnostics_csv = _write_fipspo_ti_iteration_diagnostics(
                 run_context,
                 optimizer_key,
                 iteration_records,
             )
-            diagnostics_plot = _plot_fipse_ti_iteration_diagnostics(
+            diagnostics_plot = _plot_fipspo_ti_iteration_diagnostics(
                 run_context,
                 optimizer_key,
                 iteration_records,
@@ -2153,11 +2069,9 @@ if __name__ == "__main__":
 
             eval_sol = best_record["evaluated_solution"]
             eval_sol.solve_time = total_solve_time
-            eval_sol.fipse_ti_iterations = fipse_ti_iterations
-            eval_sol.fipse_ti_completed_iterations = len(iteration_records)
-            eval_sol.fipse_ti_best_iteration = best_record["iteration"]
-            if optimizer_id == FIPSE_TI_SMOOTH:
-                eval_sol.fipse_ti_smooth_sample_count = fipse_ti_smooth_sample_count
+            eval_sol.fipspo_ti_iterations = fipspo_ti_iterations
+            eval_sol.fipspo_ti_completed_iterations = len(iteration_records)
+            eval_sol.fipspo_ti_best_iteration = best_record["iteration"]
 
             save_evaluated_solutions(
                 path_record(candidate, optimizer_id, label, eval_sol),
@@ -2179,32 +2093,23 @@ if __name__ == "__main__":
             return eval_sol
 
         # ============================================================
-        # FiPSE-TI continuous fixed-path preflight.
+        # FiPSPo-TI continuous fixed-path preflight.
         # Run before any binary formulation so fixed-path issues fail fast.
         # ============================================================
         run_iterative_fixed_path_optimizer(
-            FIPSE_TI,
-            fipse_ti_label,
-            FixedPathTrajectoryIndexedSpeedEnergyOptimizer,
+            FIPSPO_TI,
+            fipspo_ti_label,
+            FixedPathTrajectoryIndexedSpeedPowerOptimizer,
             abort_if_no_solver_success=True,
         )
 
-        run_iterative_fixed_path_optimizer(
-            FIPSE_TI_SMOOTH,
-            fipse_ti_smooth_label,
-            FixedPathSmoothInterpolatedSpeedEnergyOptimizer,
-            runner_options={
-                "smooth_interpolation_sample_count": fipse_ti_smooth_sample_count,
-            },
-        )
-
-        fipse_pa_key = path_optimizer_key(candidate, FIPSE_PA)
+        fipspo_sa_key = path_optimizer_key(candidate, FIPSPO_SA)
         if (
             (dimensions == "1D" or dimensions == "both")
-            and should_run_optimizer(FIPSE_PA)
-            and not optimizer_is_done(fipse_pa_key)
+            and should_run_optimizer(FIPSPO_SA)
+            and not optimizer_is_done(fipspo_sa_key)
         ):
-            fipse_pa_runner = FixedPathPathAveragedSpeedEnergyOptimizer(
+            fipspo_sa_runner = FixedPathSpatiallyAveragedSpeedPowerOptimizer(
                 wind_model=wind_model_1D,
                 propulsion_model=propulsion_model,
                 calm_model=calm_model,
@@ -2218,50 +2123,50 @@ if __name__ == "__main__":
                 waypoints=candidate_path.sol.waypoints,
                 path_set_ids=candidate_path.sol.set_sequence,
             )
-            fipse_pa_runner.nc_sources = nc_sources
+            fipspo_sa_runner.nc_sources = nc_sources
 
-            log.progress("[RUN] Starting %s optimization", path_log_label(candidate, fipse_pa_label))
-            ok = fipse_pa_runner.optimize(
+            log.progress("[RUN] Starting %s optimization", path_log_label(candidate, fipspo_sa_label))
+            ok = fipspo_sa_runner.optimize(
                 unit_commitment=False,
                 verbose=solver_verbose,
             )
             if ok:
-                log.debug("%s optimization succeeded.", path_log_label(candidate, fipse_pa_label))
-                _, fipse_pa_eval_sol, _, _ = evaluate_solution(
-                    fipse_pa_runner,
-                    path_log_label(candidate, fipse_pa_label),
+                log.debug("%s optimization succeeded.", path_log_label(candidate, fipspo_sa_label))
+                _, fipspo_sa_eval_sol, _, _ = evaluate_solution(
+                    fipspo_sa_runner,
+                    path_log_label(candidate, fipspo_sa_label),
                 )
                 save_evaluated_solutions(
-                    path_record(candidate, FIPSE_PA, fipse_pa_label, fipse_pa_eval_sol),
+                    path_record(candidate, FIPSPO_SA, fipspo_sa_label, fipspo_sa_eval_sol),
                 )
                 maybe_plot_solutions(
-                    [fipse_pa_runner.sol, fipse_pa_eval_sol],
+                    [fipspo_sa_runner.sol, fipspo_sa_eval_sol],
                     [
-                        f"Convex {path_log_label(candidate, fipse_pa_label)} solution",
-                        f"{path_log_label(candidate, fipse_pa_label)} evaluated solution",
+                        f"Convex {path_log_label(candidate, fipspo_sa_label)} solution",
+                        f"{path_log_label(candidate, fipspo_sa_label)} evaluated solution",
                     ],
-                    benchmark_label=f"{path_log_label(candidate, fipse_pa_label)} evaluated solution",
+                    benchmark_label=f"{path_log_label(candidate, fipspo_sa_label)} evaluated solution",
                     show=False,
-                    subfolder=relaxation_quality_dir(fipse_pa_key),
-                    map=fipse_pa_runner.map,
+                    subfolder=relaxation_quality_dir(fipspo_sa_key),
+                    map=fipspo_sa_runner.map,
                 )
             else:
-                log.error("%s optimization failed.", path_log_label(candidate, fipse_pa_label))
-                fipse_pa_eval_sol = _failed_optimizer_summary(
-                    fipse_pa_runner,
-                    fipse_pa_label,
+                log.error("%s optimization failed.", path_log_label(candidate, fipspo_sa_label))
+                fipspo_sa_eval_sol = _failed_optimizer_summary(
+                    fipspo_sa_runner,
+                    fipspo_sa_label,
                 )
                 save_evaluated_solutions(
-                    path_record(candidate, FIPSE_PA, fipse_pa_label, fipse_pa_eval_sol),
+                    path_record(candidate, FIPSPO_SA, fipspo_sa_label, fipspo_sa_eval_sol),
                 )
 
-        fipse_st_key = path_optimizer_key(candidate, FIPSE_ST)
+        fipspo_st_key = path_optimizer_key(candidate, FIPSPO_ST)
         if (
             (dimensions == "1D" or dimensions == "both")
-            and should_run_optimizer(FIPSE_ST)
-            and not optimizer_is_done(fipse_st_key)
+            and should_run_optimizer(FIPSPO_ST)
+            and not optimizer_is_done(fipspo_st_key)
         ):
-            optimizer = FixedPathSpaceTimeSpeedEnergyOptimizer(
+            optimizer = FixedPathSpaceTimeSpeedPowerOptimizer(
                 wind_model          = wind_model_1D,
                 propulsion_model    = propulsion_model,
                 calm_model          = calm_model,
@@ -2277,7 +2182,7 @@ if __name__ == "__main__":
             )
             optimizer.nc_sources = nc_sources
 
-            log.progress("[RUN] Starting %s optimization", path_log_label(candidate, fipse_st_label))
+            log.progress("[RUN] Starting %s optimization", path_log_label(candidate, fipspo_st_label))
             ok = optimizer.optimize(
                 unit_commitment     = unit_commitment,
                 restrict_to_base    = False,
@@ -2287,30 +2192,30 @@ if __name__ == "__main__":
                 verbose             = solver_verbose,
             )
             if ok:
-                log.debug("%s optimization succeeded.", path_log_label(candidate, fipse_st_label))
-                _, fipse_st_eval_sol, _, _ = evaluate_solution(
+                log.debug("%s optimization succeeded.", path_log_label(candidate, fipspo_st_label))
+                _, fipspo_st_eval_sol, _, _ = evaluate_solution(
                     optimizer,
-                    path_log_label(candidate, fipse_st_label),
+                    path_log_label(candidate, fipspo_st_label),
                 )
                 save_evaluated_solutions(
-                    path_record(candidate, FIPSE_ST, fipse_st_label, fipse_st_eval_sol),
+                    path_record(candidate, FIPSPO_ST, fipspo_st_label, fipspo_st_eval_sol),
                 )
                 maybe_plot_solutions(
-                    [optimizer.sol, fipse_st_eval_sol],
+                    [optimizer.sol, fipspo_st_eval_sol],
                     [
-                        f"Convex {path_log_label(candidate, fipse_st_label)} solution",
-                        f"{path_log_label(candidate, fipse_st_label)} evaluated solution",
+                        f"Convex {path_log_label(candidate, fipspo_st_label)} solution",
+                        f"{path_log_label(candidate, fipspo_st_label)} evaluated solution",
                     ],
-                    benchmark_label=f"{path_log_label(candidate, fipse_st_label)} evaluated solution",
+                    benchmark_label=f"{path_log_label(candidate, fipspo_st_label)} evaluated solution",
                     show=False,
-                    subfolder=relaxation_quality_dir(fipse_st_key),
+                    subfolder=relaxation_quality_dir(fipspo_st_key),
                     map=optimizer.map,
                 )
             else:
-                log.error("%s optimization failed.", path_log_label(candidate, fipse_st_label))
-                fipse_st_eval_sol = _failed_optimizer_summary(optimizer, fipse_st_label)
+                log.error("%s optimization failed.", path_log_label(candidate, fipspo_st_label))
+                fipspo_st_eval_sol = _failed_optimizer_summary(optimizer, fipspo_st_label)
                 save_evaluated_solutions(
-                    path_record(candidate, FIPSE_ST, fipse_st_label, fipse_st_eval_sol),
+                    path_record(candidate, FIPSPO_ST, fipspo_st_label, fipspo_st_eval_sol),
                 )
 
     for candidate in path_candidates:
@@ -2321,10 +2226,10 @@ if __name__ == "__main__":
 
     if (
         (dimensions == "2D" or dimensions == "both")
-        and should_run_optimizer(JOPSE_D)
-        and not optimizer_is_done(JOPSE_D)
+        and should_run_optimizer(JOPSPO_D)
+        and not optimizer_is_done(JOPSPO_D)
     ):
-        optimizer = JointPathDiscreteSpeedEnergyOptimizer(
+        optimizer = JointPathDiscreteSpeedPowerOptimizer(
             wind_model          = set_wind_model_2D,
             propulsion_model    = propulsion_model,
             calm_model          = calm_model,
@@ -2341,7 +2246,7 @@ if __name__ == "__main__":
         # Plot current position and destination
         init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
         optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
-        log.progress("[RUN] Starting %s optimization", jopse_d_label)
+        log.progress("[RUN] Starting %s optimization", jopspo_d_label)
         ok = optimizer.optimize(
             unit_commitment=unit_commitment,
             ordered_sets = ordered_sets,
@@ -2354,83 +2259,76 @@ if __name__ == "__main__":
         )
         if ok:
             maybe_plot_sets_and_points(optimizer.sol.ship_pos, optimizer.map.set_ineq)
-            _, jopse_d_eval_sol, _, _ = evaluate_solution(
+            _, jopspo_d_eval_sol, _, _ = evaluate_solution(
                 optimizer,
-                jopse_d_label,
+                jopspo_d_label,
             )
             save_evaluated_solutions(
-                primary_path_record(JOPSE_D, jopse_d_label, jopse_d_eval_sol),
+                primary_path_record(JOPSPO_D, jopspo_d_label, jopspo_d_eval_sol),
             )
             maybe_plot_solutions(
-                [optimizer.sol, jopse_d_eval_sol],
-                [f"Convex {jopse_d_label} solution", f"{jopse_d_label} evaluated solution"],
-                benchmark_label=f"{jopse_d_label} evaluated solution",
+                [optimizer.sol, jopspo_d_eval_sol],
+                [f"Convex {jopspo_d_label} solution", f"{jopspo_d_label} evaluated solution"],
+                benchmark_label=f"{jopspo_d_label} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(JOPSE_D),
+                subfolder=relaxation_quality_dir(JOPSPO_D),
                 map=optimizer.map,
             )
         else:
-            log.error("%s optimization failed.", jopse_d_label)
-            jopse_d_eval_sol = _failed_optimizer_summary(optimizer, jopse_d_label)
+            log.error("%s optimization failed.", jopspo_d_label)
+            jopspo_d_eval_sol = _failed_optimizer_summary(optimizer, jopspo_d_label)
             save_evaluated_solutions(
-                primary_path_record(JOPSE_D, jopse_d_label, jopse_d_eval_sol),
+                primary_path_record(JOPSPO_D, jopspo_d_label, jopspo_d_eval_sol),
             )
 
         if dimensions == "2D":
             print_debug_report()
 
-    if dimensions == "both" and (
-        (should_run_optimizer(JOPSE_C_DEPARTURE) and not optimizer_is_done(JOPSE_C_DEPARTURE))
-        or (should_run_optimizer(JOPSE_C_TRANSITION) and not optimizer_is_done(JOPSE_C_TRANSITION))
+    if (
+        dimensions == "both"
+        and should_run_optimizer(JOPSPO_C)
+        and not optimizer_is_done(JOPSPO_C)
     ):
-        def run_jopse_c_variant(key, label, use_transition_wind_model):
-            optimizer = JointPathContinuousSpeedEnergyOptimizer(
-                wind_model=set_wind_model_2D,
-                wind_model_nd=wind_model_transition_1D if use_transition_wind_model else None,
-                propulsion_model=propulsion_model,
-                calm_model=calm_model,
-                generator_models=generatorModels,
-                map=map,
-                itinerary=itinerary,
-                states=states,
-                weather=weather,
-                ship=ship,
-                ref_speed=ref_speed,
-                path_set_ids=path.sol.set_sequence,
-                use_transition_wind_model=use_transition_wind_model,
-            )
-            optimizer.nc_sources = nc_sources
+        optimizer = JointPathContinuousSpeedPowerOptimizer(
+            wind_model=set_wind_model_2D,
+            wind_model_nd=None,
+            propulsion_model=propulsion_model,
+            calm_model=calm_model,
+            generator_models=generatorModels,
+            map=map,
+            itinerary=itinerary,
+            states=states,
+            weather=weather,
+            ship=ship,
+            ref_speed=ref_speed,
+            path_set_ids=path.sol.set_sequence,
+            use_transition_wind_model=False,
+        )
+        optimizer.nc_sources = nc_sources
 
-            init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
-            optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
+        init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
+        optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
 
-            log.progress("[RUN] Starting %s optimization", label)
-            ok = optimizer.optimize(
-                unit_commitment=unit_commitment,
-                ordered_sets=ordered_sets,
-                min_timestep=False,
-                enforce_adjacency=True,
-                restrict_to_base=False,
-                base_solution=spacs.sol,
-                base_set_radius=1,
-                use_transition_wind_model=use_transition_wind_model,
-                verbose=solver_verbose,
-            )
-            if not ok:
-                log.error("%s optimization failed.", label)
-                failed_sol = _failed_optimizer_summary(optimizer, label)
-                save_evaluated_solutions(
-                    primary_path_record(key, label, failed_sol),
-                )
-                return optimizer, failed_sol
-
+        log.progress("[RUN] Starting %s optimization", jopspo_c_label)
+        ok = optimizer.optimize(
+            unit_commitment=unit_commitment,
+            ordered_sets=ordered_sets,
+            min_timestep=False,
+            enforce_adjacency=True,
+            restrict_to_base=False,
+            base_solution=spacs.sol,
+            base_set_radius=1,
+            use_transition_wind_model=False,
+            verbose=solver_verbose,
+        )
+        if ok:
             maybe_plot_sets_and_points(optimizer.sol.ship_pos, optimizer.map.set_ineq)
-            _, eval_sol, _, _ = evaluate_solution(
+            _, jopspo_c_eval_sol, _, _ = evaluate_solution(
                 optimizer,
-                label,
+                jopspo_c_label,
             )
             save_evaluated_solutions(
-                primary_path_record(key, label, eval_sol),
+                primary_path_record(JOPSPO_C, jopspo_c_label, jopspo_c_eval_sol),
             )
             for name in [
                 "prop_power",
@@ -2441,62 +2339,20 @@ if __name__ == "__main__":
             ]:
                 log.debug("%s", name)
                 log.debug("  optimizer: %s", np.asarray(optimizer.sol.__dict__[name]).shape)
-                log.debug("  evaluator: %s", np.asarray(eval_sol.__dict__[name]).shape)
+                log.debug("  evaluator: %s", np.asarray(jopspo_c_eval_sol.__dict__[name]).shape)
             maybe_plot_solutions(
-                [optimizer.sol, eval_sol],
-                [f"Convex {label} solution", f"{label} evaluated solution"],
-                benchmark_label=f"{label} evaluated solution",
+                [optimizer.sol, jopspo_c_eval_sol],
+                [f"Convex {jopspo_c_label} solution", f"{jopspo_c_label} evaluated solution"],
+                benchmark_label=f"{jopspo_c_label} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(key),
+                subfolder=relaxation_quality_dir(JOPSPO_C),
                 map=optimizer.map,
             )
-            return optimizer, eval_sol
-
-        jopse_c_performance_rows = []
-        if (
-            run_jopse_c_transition_weather
-            and should_run_optimizer(JOPSE_C_TRANSITION)
-            and not optimizer_is_done(JOPSE_C_TRANSITION)
-        ):
-            jopse_c_optimizer, jopse_c_transition_eval_sol = run_jopse_c_variant(
-                JOPSE_C_TRANSITION,
-                jopse_c_transition_label,
-                True,
-            )
-            jopse_c_performance_rows.append(
-                (jopse_c_transition_label, jopse_c_optimizer, jopse_c_transition_eval_sol)
-            )
-        if should_run_optimizer(JOPSE_C_DEPARTURE) and not optimizer_is_done(JOPSE_C_DEPARTURE):
-            (
-                jopse_c_departure_optimizer,
-                jopse_c_departure_eval_sol,
-            ) = run_jopse_c_variant(
-                JOPSE_C_DEPARTURE,
-                jopse_c_departure_label,
-                False,
-            )
-            jopse_c_performance_rows.append(
-                (
-                    jopse_c_departure_label,
-                    jopse_c_departure_optimizer,
-                    jopse_c_departure_eval_sol,
-                )
-            )
-
-        log.verbose("JoPSE-C performance comparison")
-        log.verbose(
-            "variant                         optimizer_cost      solve_s   opt_status          "
-            "eval_cost       eval_valid"
-        )
-        for label, optimizer, eval_sol in jopse_c_performance_rows:
-            opt_sol = getattr(optimizer, "sol", None)
-            opt_solve = np.nan if opt_sol is None else float(opt_sol.solve_time)
-            opt_status = _status_or_na(opt_sol)
-            eval_validity = _validity_or_na(eval_sol)
-            log.verbose(
-                f"{label:<30} "
-                f"{_cost_label(opt_sol, 14)} {opt_solve:>10.2f} {opt_status:>14s} "
-                f"{_cost_label(eval_sol, 14)} {eval_validity:>10s}"
+        else:
+            log.error("%s optimization failed.", jopspo_c_label)
+            failed_sol = _failed_optimizer_summary(optimizer, jopspo_c_label)
+            save_evaluated_solutions(
+                primary_path_record(JOPSPO_C, jopspo_c_label, failed_sol),
             )
 
         print_debug_report()

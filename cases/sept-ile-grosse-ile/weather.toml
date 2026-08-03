@@ -8,7 +8,7 @@ currents = "../../weather_data/sept-ile-grande-entree/currents.nc"
 atmo = "../../weather_data/sept-ile-grande-entree/atmo.nc"
 sun = "../../weather_data/sept-ile-grande-entree/sun.nc"
 
-[variants.jun01.files]
+[variants.may31.files]
 currents = "../../weather_data/sept-ile-grande-entree/currents.nc"
 atmo = "../../weather_data/sept-ile-grande-entree/atmo.nc"
 sun = "../../weather_data/sept-ile-grande-entree/sun.nc"

@@ -9,7 +9,7 @@
 [params]
 soc_i               = 1.5
 soc_f               = 3.0
-timestep            = 3.0
+timestep            = 2.0
 fuel_price          = 1.2155
 init_speed          = 0
 
@@ -38,7 +38,7 @@ power = 0.3
 #power_cost          : ($/MWh)
 # ============================
 [[transit]]
-city                = "West End"
+city                = "Freeport"
 lat                 = 26.698933
 lon                 = -79.137095
 power_cost          = 363.5

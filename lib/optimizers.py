@@ -17,13 +17,11 @@ from lib.utils import classify_timesteps, dx_dy_km, compute_port_set_indices, po
 from lib.weather_interpolation import build_path_segment_weather_inputs, interpolated_weather_at, query_time_for_segment, sample_weather_average
 from lib.debug_diagnostics import record_optimizer_debug
 from lib.optimizer_names import (
-    FIPSE_PA,
-    FIPSE_ST,
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
-    JOPSE_C_DEPARTURE,
-    JOPSE_C_TRANSITION,
-    JOPSE_D,
+    FIPSPO_SA,
+    FIPSPO_ST,
+    FIPSPO_TI,
+    JOPSPO_C,
+    JOPSPO_D,
     SPACS,
     optimizer_display_label,
 )
@@ -33,12 +31,10 @@ from lib.logging_utils import solve_with_logging
 
 _CVXPY_SUCCESS_STATUSES = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
 _SPACS_LABEL = optimizer_display_label(SPACS)
-_FIPSE_ST_LABEL = optimizer_display_label(FIPSE_ST)
-_FIPSE_TI_LABEL = optimizer_display_label(FIPSE_TI)
-_FIPSE_TI_SMOOTH_LABEL = optimizer_display_label(FIPSE_TI_SMOOTH)
-_JOPSE_D_LABEL = optimizer_display_label(JOPSE_D)
-_JOPSE_C_DEPARTURE_LABEL = optimizer_display_label(JOPSE_C_DEPARTURE)
-_JOPSE_C_TRANSITION_LABEL = optimizer_display_label(JOPSE_C_TRANSITION)
+_FIPSPO_ST_LABEL = optimizer_display_label(FIPSPO_ST)
+_FIPSPO_TI_LABEL = optimizer_display_label(FIPSPO_TI)
+_JOPSPO_D_LABEL = optimizer_display_label(JOPSPO_D)
+_JOPSPO_C_LABEL = optimizer_display_label(JOPSPO_C)
 
 
 def _cvxpy_variable_scalar_count(variable) -> int:
@@ -276,13 +272,13 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
     return sol
 
 
-def _jopse_c_normal_wind_inactive_expr(set_selection, t: int, z: int, use_transition_wind_model: bool):
+def _jopspo_c_normal_wind_inactive_expr(set_selection, t: int, z: int, use_transition_wind_model: bool):
     if use_transition_wind_model:
         return 2 - set_selection[t, z] - set_selection[t + 1, z]
     return 1 - set_selection[t, z]
 
 
-def _jopse_c_transition_wind_inactive_expr(set_selection, t: int, z: int, z_next: int):
+def _jopspo_c_set_change_wind_inactive_expr(set_selection, t: int, z: int, z_next: int):
     return 2 - set_selection[t, z] - set_selection[t + 1, z_next]
 
 
@@ -365,6 +361,8 @@ class Solution:
     timestep_start_offset_h : Optional[np.ndarray] = None
     timestep_mid_offset_h   : Optional[np.ndarray] = None
     timestep_end_offset_h   : Optional[np.ndarray] = None
+    time_origin_datetime    : Optional[str] = None
+    weather_override        : Optional[Dict] = None
     interval_port_idx       : Optional[np.ndarray] = None
     solar_power_available   : Optional[np.ndarray] = None
     first_stage_optimizer   : Optional[str] = None
@@ -731,6 +729,59 @@ def _future_dt_h(itinerary, states, T_future: int) -> np.ndarray:
     return out
 
 
+def _future_time_origin_datetime(itinerary, states) -> Optional[str]:
+    t0 = int(getattr(states, "timesteps_completed", 0))
+
+    times = getattr(itinerary, "time_points", None)
+    if times is not None and len(times) > t0:
+        try:
+            origin = pd.to_datetime(times[t0])
+            if not pd.isna(origin):
+                return origin.isoformat()
+        except (TypeError, ValueError):
+            pass
+
+    if not getattr(itinerary, "transits", None):
+        return None
+
+    try:
+        itinerary_start = pd.to_datetime(itinerary.transits[0].arrival_datetime)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if pd.isna(itinerary_start):
+        return None
+
+    offsets = getattr(itinerary, "timestep_start_offset_h", None)
+    if offsets is not None and len(offsets) > t0:
+        try:
+            offset_h = float(np.asarray(offsets, dtype=float).reshape(-1)[t0])
+            if np.isfinite(offset_h):
+                return (
+                    itinerary_start + pd.to_timedelta(offset_h, unit="h")
+                ).isoformat()
+        except (TypeError, ValueError, IndexError):
+            pass
+
+    dt = getattr(itinerary, "timestep_dt_h", None)
+    if dt is not None and len(dt) >= t0:
+        try:
+            elapsed_h = float(np.sum(np.asarray(dt, dtype=float).reshape(-1)[:t0]))
+            if np.isfinite(elapsed_h):
+                return (
+                    itinerary_start + pd.to_timedelta(elapsed_h, unit="h")
+                ).isoformat()
+        except (TypeError, ValueError):
+            pass
+
+    try:
+        elapsed_h = t0 * float(itinerary.timestep)
+    except (TypeError, ValueError, AttributeError):
+        return itinerary_start.isoformat()
+    if not np.isfinite(elapsed_h):
+        return itinerary_start.isoformat()
+    return (itinerary_start + pd.to_timedelta(elapsed_h, unit="h")).isoformat()
+
+
 def _future_auxiliary_power(itinerary, states, T_future: int) -> np.ndarray:
     aux = getattr(itinerary, "auxiliary_power", None)
     if aux is None or len(aux) == 0:
@@ -1068,7 +1119,7 @@ def _ship_speed_limit_matrix(map_obj, itinerary, states, ship, T_future: int) ->
     return ship_speed_limit_matrix(map_obj, itinerary, states, ship, T_future)
 
 
-def _jopse_c_leg_metrics(
+def _jopspo_c_leg_metrics(
     ship_pos,
     crossing_point,
     set_selection,
@@ -1078,7 +1129,7 @@ def _jopse_c_leg_metrics(
     interval_sail_fraction=None,
 ):
     """
-    Compute JoPSE-C geometry and water-relative leg metrics from solved positions.
+    Compute JoPSPo-C geometry and water-relative leg metrics from solved positions.
 
     Positions are in km, currents are in m/s, and returned speeds are in m/s.
     This mirrors the paper formulation: crossing time stays free, scalar speed
@@ -1191,7 +1242,7 @@ def _jopse_c_leg_metrics(
 
 
 @dataclass
-class JointPathDiscreteSpeedEnergyOptimizer:
+class JointPathDiscreteSpeedPowerOptimizer:
     # Left point indexing
     # Convex non-linear least-squares models
     wind_model          : WindModel2D
@@ -1229,7 +1280,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
     ):
         constraints = []
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _JOPSE_D_LABEL)
+        _require_convex_ship_models(self, _JOPSPO_D_LABEL)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
         if transition_overlap_tol_km < 0.0:
             raise ValueError("transition_overlap_tol_km must be nonnegative.")
@@ -1241,6 +1292,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
         H = 2  # two half-timestep segments
 
         timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
         auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
         half_dt_h = 0.5 * timestep_dt_h
         ship_speed_limit = _ship_speed_limit_matrix(
@@ -1326,7 +1378,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
                 self.map.set_adj,
                 current_set=current_set,
                 destination_set=int(port_set_idx[-1]),
-                optimizer_name=_JOPSE_D_LABEL,
+                optimizer_name=_JOPSPO_D_LABEL,
             )
 
             log.debug("Ordered set ids from %s: %s", ordered_set_source, ordered_set_ids)
@@ -1465,7 +1517,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
                     if allowed_set_mask[t, z] < 0.5:
                         constraints += [set_selection[t, z] == 0]
 
-            log.debug("Restricted %s sets to base +/- %s.", _JOPSE_D_LABEL, base_set_radius)
+            log.debug("Restricted %s sets to base +/- %s.", _JOPSPO_D_LABEL, base_set_radius)
 
         # ================================================ EARTH-FIXED SPEED ==========================================
         ship_speed_x = cp.Variable((T_future, H))
@@ -1763,7 +1815,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
         self.solve_time = solve_time
 
         # ================================================= RESULTS ====================================================
-        if _solver_succeeded(problem, _JOPSE_D_LABEL):
+        if _solver_succeeded(problem, _JOPSPO_D_LABEL):
 
             gen_on_out = _value_array(generator_dispatch.gen_on)
             gen_startup_out = _value_array(generator_dispatch.startup)
@@ -1840,6 +1892,7 @@ class JointPathDiscreteSpeedEnergyOptimizer:
                 crossing_point          = crossing_point_out,
                 step_distance           = step_distance_out,
                 timestep_dt_h           = timestep_dt_h,
+                time_origin_datetime    = time_origin_datetime,
                 interval_port_idx       = interval_port_idx,
                 gen_startup             = gen_startup_out,
                 gen_shutdown            = gen_shutdown_out,
@@ -1855,10 +1908,10 @@ class JointPathDiscreteSpeedEnergyOptimizer:
                 ship=self.ship,
             )
             record_optimizer_debug(
-                _JOPSE_D_LABEL,
+                _JOPSPO_D_LABEL,
                 self,
                 {
-                    "mode": JOPSE_D,
+                    "mode": JOPSPO_D,
                     "set_selection": set_selection.value,
                     "ship_speed_vec": ship_speed_out,
                     "rel_speed_vec": speed_rel_water_out,
@@ -1878,12 +1931,12 @@ class JointPathDiscreteSpeedEnergyOptimizer:
             return 1
 
         else:
-            log.error("%s optimization status: %s", _JOPSE_D_LABEL, problem.status)
+            log.error("%s optimization status: %s", _JOPSPO_D_LABEL, problem.status)
             self.failure_reason = f"solver_status:{problem.status}"
             return 0
 
 @dataclass
-class JointPathContinuousSpeedEnergyOptimizer:
+class JointPathContinuousSpeedPowerOptimizer:
     wind_model          : WindModel2D
     wind_model_nd       : Optional[WindModelTransition1D]
     propulsion_model    : PropulsionModel
@@ -1922,7 +1975,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
     ):
         constraints = []
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _JOPSE_C_DEPARTURE_LABEL)
+        _require_convex_ship_models(self, _JOPSPO_C_LABEL)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
         if transition_overlap_tol_km < 0.0:
             raise ValueError("transition_overlap_tol_km must be nonnegative.")
@@ -1934,6 +1987,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
 
         T_future = self.itinerary.nb_timesteps - self.states.timesteps_completed
         timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
         auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
         half_dt_h = 0.5 * timestep_dt_h
         ship_speed_limit = _ship_speed_limit_matrix(
@@ -1947,7 +2001,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
         interval_sail = interval_sail_fraction > 0.5
         interval_port_idx = _future_interval_port_idx(self.itinerary, self.states, T_future, port_idx)
         if use_transition_wind_model and self.wind_model_nd is None:
-            raise ValueError("JoPSE-C transition weather model option requires wind_model_nd.")
+            raise ValueError("JoPSPo-C transition wind model option requires wind_model_nd.")
         transition_valid_pairs = (
             getattr(self.wind_model_nd, "valid_pairs", None)
             if use_transition_wind_model
@@ -1955,7 +2009,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
         )
         if use_transition_wind_model and transition_valid_pairs is not None and not enforce_adjacency:
             raise ValueError(
-                "JoPSE-C transition weather model is fitted only for adjacent set pairs; "
+                "JoPSPo-C transition wind model is fitted only for adjacent set pairs; "
                 "use enforce_adjacency=True or fit transition coefficients for all allowed pairs."
             )
 
@@ -2033,7 +2087,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
                 self.map.set_adj,
                 current_set=current_set,
                 destination_set=int(port_set_idx[-1]),
-                optimizer_name=_JOPSE_C_DEPARTURE_LABEL,
+                optimizer_name=_JOPSPO_C_LABEL,
             )
 
             log.debug("Ordered set ids from %s: %s", ordered_set_source, ordered_set_ids)
@@ -2172,7 +2226,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
                     if allowed_set_mask[t, z] < 0.5:
                         constraints += [set_selection[t, z] == 0]
 
-            log.debug("Restricted JoPSE-C sets to base +/- %s.", base_set_radius)
+            log.debug("Restricted JoPSPo-C sets to base +/- %s.", base_set_radius)
 
         # ================================================ EARTH-FIXED SPEED ==========================================
         ship_speed_x = cp.Variable(T_future)
@@ -2193,7 +2247,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
                 ]
 
         for t in range(T_future):
-            # JoPSE-C keeps crossing time free; legal speed applies to the scalar
+            # JoPSPo-C keeps crossing time free; legal speed applies to the scalar
             # speed magnitude from total leg distance, not to helper-leg speeds.
             constraints += [
                 speed_mag[t] <= set_selection[t, :] @ ship_speed_limit[:, t],
@@ -2285,7 +2339,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
             if interval_sail_fraction[t] > 0.01:
 
                 for z in range(self.map.nb_sets):
-                    normal_inactive = _jopse_c_normal_wind_inactive_expr(
+                    normal_inactive = _jopspo_c_normal_wind_inactive_expr(
                         set_selection,
                         t,
                         z,
@@ -2320,7 +2374,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
                             if transition_valid_pairs is not None and not transition_valid_pairs[z, z_next]:
                                 continue
 
-                            transition_inactive = _jopse_c_transition_wind_inactive_expr(
+                            transition_inactive = _jopspo_c_set_change_wind_inactive_expr(
                                 set_selection,
                                 t,
                                 z,
@@ -2500,11 +2554,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
         self.solve_time = solve_time
 
         # ================================================= RESULTS ====================================================
-        active_label = (
-            _JOPSE_C_TRANSITION_LABEL
-            if use_transition_wind_model
-            else _JOPSE_C_DEPARTURE_LABEL
-        )
+        active_label = _JOPSPO_C_LABEL
 
         if _solver_succeeded(problem, active_label):
             gen_on_out = _value_array(generator_dispatch.gen_on)
@@ -2515,7 +2565,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
             set_selection_out = np.asarray(set_selection.value, dtype=float)
             ship_pos_out = np.asarray(ship_pos.value, dtype=float)
             crossing_point_out = np.asarray(crossing_point.value, dtype=float)
-            leg_metrics = _jopse_c_leg_metrics(
+            leg_metrics = _jopspo_c_leg_metrics(
                 ship_pos_out,
                 crossing_point_out,
                 set_selection_out,
@@ -2569,17 +2619,14 @@ class JointPathContinuousSpeedEnergyOptimizer:
                 segment_dt_h            = None,
                 path_set_ids           = np.array(self.path_set_ids),
                 timestep_dt_h           = timestep_dt_h,
+                time_origin_datetime    = time_origin_datetime,
                 interval_port_idx       = interval_port_idx,
                 gen_startup             = gen_startup_out,
                 gen_shutdown            = gen_shutdown_out,
                 generator_transition_cost= generator_transition_cost,
                 generator_unit_commitment=unit_commitment,
                 zone_membership_binary_count=self.zone_membership_binary_count,
-                first_stage_optimizer   = (
-                    _JOPSE_C_TRANSITION_LABEL
-                    if use_transition_wind_model
-                    else _JOPSE_C_DEPARTURE_LABEL
-                ),
+                first_stage_optimizer   = _JOPSPO_C_LABEL,
                 solver_status=problem.status,
             )
             annotate_fit_range_warnings(
@@ -2596,9 +2643,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
                 active_label,
                 self,
                 {
-                    "mode": JOPSE_C_TRANSITION
-                    if use_transition_wind_model
-                    else JOPSE_C_DEPARTURE,
+                    "mode": JOPSPO_C,
                     "use_transition_wind_model": use_transition_wind_model,
                     "set_selection": set_selection.value,
                     "ship_speed_x": ship_speed_x.value,
@@ -2628,7 +2673,7 @@ class JointPathContinuousSpeedEnergyOptimizer:
             return 0
 
 @dataclass
-class FixedPathSpaceTimeSpeedEnergyOptimizer:
+class FixedPathSpaceTimeSpeedPowerOptimizer:
     wind_model          : WindModel1D
     propulsion_model    : PropulsionModel
     calm_model          : CalmWaterModel
@@ -2664,7 +2709,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
         T_future: int,
     ):
         if self.nc_sources is None:
-            raise ValueError("FiPSE-ST requires nc_sources prepared from weather.toml.")
+            raise ValueError("FiPSPo-ST requires nc_sources prepared from weather.toml.")
 
         weather_inputs = build_path_segment_weather_inputs(
             self.nc_sources,
@@ -2698,9 +2743,9 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
             diagnostic_wind_samples=weather_inputs["diagnostic_wind_samples"],
         )
 
-        log.debug("[FiPSE-ST] fitted path-segment sampled wind models")
-        log.debug("[FiPSE-ST] sampled current_x first segment: %s", current_x_path[0, :5])
-        log.debug("[FiPSE-ST] sampled irradiance first segment: %s", irradiance_path[0, :5])
+        log.debug("[FiPSPo-ST] fitted path-segment sampled wind models")
+        log.debug("[FiPSPo-ST] sampled current_x first segment: %s", current_x_path[0, :5])
+        log.debug("[FiPSPo-ST] sampled irradiance first segment: %s", irradiance_path[0, :5])
 
     def optimize(
         self,
@@ -2714,13 +2759,14 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
     ):
         constraints = []
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _FIPSE_ST_LABEL)
+        _require_convex_ship_models(self, _FIPSPO_ST_LABEL)
 
         if self.states.timesteps_completed >= self.itinerary.nb_timesteps:
             raise ValueError("No timesteps left to optimize; trip is finished.")
 
         T_future = self.itinerary.nb_timesteps - self.states.timesteps_completed
         timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
         auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
         ship_speed_limit = _ship_speed_limit_matrix(
             self.map, self.itinerary, self.states, self.ship, T_future
@@ -2891,7 +2937,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
                     if allowed_set_mask[t, s] < 0.5:
                         constraints += [path_set_selection[t, s] == 0]
 
-            log.debug("Restricted %s segments to base +/- %s.", _FIPSE_ST_LABEL, base_set_radius)
+            log.debug("Restricted %s segments to base +/- %s.", _FIPSPO_ST_LABEL, base_set_radius)
 
         # ================================= SPEED =================================
         step_distance = cp.Variable(T_future, nonneg=True)
@@ -2911,7 +2957,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
             constraints += [cp.sum(speed_set_end[t, :]) == speed_mag[t]]
 
             for s in range(nb_path_sets):
-                # FiPSE-ST uses one legal speed per timestep. Start/end auxiliaries
+                # FiPSPo-ST uses one legal speed per timestep. Start/end auxiliaries
                 # only select heading/current approximations, so both endpoints
                 # conservatively cap the full timestep speed.
                 constraints += [
@@ -3014,7 +3060,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
 
 
         if self.wind_model_path is None:
-            raise ValueError("FiPSE-ST path-sampled wind model was not fitted.")
+            raise ValueError("FiPSPo-ST path-sampled wind model was not fitted.")
         WIND_BIG_M = float(self.wind_model_path.big_m_resistance)
 
         constraints += [wind_resistance <= WIND_BIG_M]
@@ -3227,8 +3273,8 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
         self.solver_status = problem.status
         self.solve_time = solve_time
 
-        if not _solver_succeeded(problem, _FIPSE_ST_LABEL):
-            log.error("%s optimization status: %s", _FIPSE_ST_LABEL, problem.status)
+        if not _solver_succeeded(problem, _FIPSPO_ST_LABEL):
+            log.error("%s optimization status: %s", _FIPSPO_ST_LABEL, problem.status)
             self.failure_reason = f"solver_status:{problem.status}"
             return 0
 
@@ -3237,7 +3283,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
         _assert_fixed_path_single_waypoint_per_timestep(
             D_breaks,
             d_opt,
-            _FIPSE_ST_LABEL,
+            _FIPSPO_ST_LABEL,
             waypoints=waypoints,
             path_set_ids=path_set_ids,
         )
@@ -3320,6 +3366,7 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
             step_distance=np.asarray(step_distance.value),
             segment_dt_h=None,
             timestep_dt_h=timestep_dt_h,
+            time_origin_datetime=time_origin_datetime,
             interval_port_idx=interval_port_idx,
             gen_startup=gen_startup_out,
             gen_shutdown=gen_shutdown_out,
@@ -3339,10 +3386,10 @@ class FixedPathSpaceTimeSpeedEnergyOptimizer:
             ship=self.ship,
         )
         record_optimizer_debug(
-            _FIPSE_ST_LABEL,
+            _FIPSPO_ST_LABEL,
             self,
             {
-                "mode": FIPSE_ST,
+                "mode": FIPSPO_ST,
                 "path_set_selection": path_set_selection.value,
                 "ship_speed_split_value": np.stack(
                     [
@@ -3395,55 +3442,13 @@ def _fixed_path_equidistant_sample_points(waypoints, n_points: int = 10):
     return distances, points
 
 
-def _validate_smooth_interpolation_sample_count(n_points: int) -> int:
-    if isinstance(n_points, bool):
-        raise ValueError("smooth_interpolation_sample_count must be a positive odd integer.")
-    try:
-        n = int(n_points)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "smooth_interpolation_sample_count must be a positive odd integer."
-        ) from exc
-    if n < 1 or n % 2 == 0:
-        raise ValueError("smooth_interpolation_sample_count must be a positive odd integer.")
-    return n
-
-
-def _smooth_interpolation_reference_distances(
-    path_distance,
-    timestep_index: int,
-    *,
-    n_points: int = 5,
-) -> np.ndarray:
-    d_ref = np.asarray(path_distance, dtype=float).reshape(-1)
-    if d_ref.size < 2:
-        raise ValueError("path_distance must contain at least two timestep edges.")
-    if not np.all(np.isfinite(d_ref)):
-        raise ValueError("path_distance must contain only finite values.")
-
-    n = _validate_smooth_interpolation_sample_count(n_points)
-    half_width = n // 2
-    center_index = float(timestep_index) + 0.5
-    query_indices = center_index + 0.5 * np.arange(-half_width, half_width + 1)
-    max_index = float(d_ref.size - 1)
-    query_indices = query_indices[
-        (query_indices >= 0.0)
-        & (query_indices <= max_index)
-    ]
-    if query_indices.size == 0:
-        raise ValueError("smooth interpolation produced no in-range reference samples.")
-
-    edge_indices = np.arange(d_ref.size, dtype=float)
-    return np.interp(query_indices, edge_indices, d_ref)
-
-
 @dataclass
-class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
+class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
     """
-    Fixed-path speed-and-energy optimizer with trajectory-indexed weather.
+    Fixed-path speed-power optimizer with trajectory-indexed weather.
 
     Weather and heading are sampled from a fixed reference trajectory and
-    indexed by time. Speed and energy remain optimized, but weather does not
+    indexed by time. Speed and power remain optimized, but weather does not
     move with the optimized trajectory.
     """
 
@@ -3462,9 +3467,8 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
     waypoints           : np.ndarray
     path_set_ids       : List[int]
     weather_sampling_mode: str = "trajectory_midpoint"
-    path_average_sample_count: int = 10
-    smooth_interpolation_sample_count: int = 5
-    optimizer_id: str = FIPSE_TI
+    spatial_average_sample_count: int = 10
+    optimizer_id: str = FIPSPO_TI
 
     sol: Optional[Solution] = field(default=None, init=False)
     ref: Optional[dict] = field(default=None, init=False)
@@ -3474,10 +3478,8 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
     sampled_wind: Optional[np.ndarray] = field(default=None, init=False)
     sampled_irradiance: Optional[np.ndarray] = field(default=None, init=False)
     sampled_course_angle: Optional[np.ndarray] = field(default=None, init=False)
-    path_average_distances: Optional[np.ndarray] = field(default=None, init=False)
-    path_average_points: Optional[np.ndarray] = field(default=None, init=False)
-    smooth_interpolation_distances: Optional[List[np.ndarray]] = field(default=None, init=False)
-    smooth_interpolation_points: Optional[List[np.ndarray]] = field(default=None, init=False)
+    spatial_average_distances: Optional[np.ndarray] = field(default=None, init=False)
+    spatial_average_points: Optional[np.ndarray] = field(default=None, init=False)
     nc_sources: Optional[dict] = field(default=None, init=False)
     solver_status: Optional[str] = field(default=None, init=False)
     solve_time: Optional[float] = field(default=None, init=False)
@@ -3568,33 +3570,21 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
             )
 
         weather_sampling_mode = str(self.weather_sampling_mode)
-        if weather_sampling_mode == "path_average":
+        if weather_sampling_mode == "spatial_average":
             (
-                self.path_average_distances,
-                self.path_average_points,
+                self.spatial_average_distances,
+                self.spatial_average_points,
             ) = _fixed_path_equidistant_sample_points(
                 waypoints,
-                self.path_average_sample_count,
+                self.spatial_average_sample_count,
             )
-            self.smooth_interpolation_distances = None
-            self.smooth_interpolation_points = None
-        elif weather_sampling_mode == "smooth_interpolation":
-            _validate_smooth_interpolation_sample_count(
-                self.smooth_interpolation_sample_count
-            )
-            self.path_average_distances = None
-            self.path_average_points = None
-            self.smooth_interpolation_distances = []
-            self.smooth_interpolation_points = []
         elif weather_sampling_mode == "trajectory_midpoint":
-            self.path_average_distances = None
-            self.path_average_points = None
-            self.smooth_interpolation_distances = None
-            self.smooth_interpolation_points = None
+            self.spatial_average_distances = None
+            self.spatial_average_points = None
         else:
             raise ValueError(
                 "weather_sampling_mode must be one of: "
-                "trajectory_midpoint, smooth_interpolation, path_average"
+                "trajectory_midpoint, spatial_average"
             )
 
         for t in range(T_future):
@@ -3611,29 +3601,11 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
                 t,
                 0.5 * float(timestep_dt_h[t]),
             )
-            if weather_sampling_mode == "path_average":
+            if weather_sampling_mode == "spatial_average":
                 w = sample_weather_average(
                     self.nc_sources,
                     self.map,
-                    self.path_average_points,
-                    query_time,
-                )
-            elif weather_sampling_mode == "smooth_interpolation":
-                sample_distances = _smooth_interpolation_reference_distances(
-                    d_ref,
-                    t,
-                    n_points=self.smooth_interpolation_sample_count,
-                )
-                sample_points = np.vstack([
-                    xy_from_path_distance(waypoints, d_sample)
-                    for d_sample in sample_distances
-                ])
-                self.smooth_interpolation_distances.append(sample_distances)
-                self.smooth_interpolation_points.append(sample_points)
-                w = sample_weather_average(
-                    self.nc_sources,
-                    self.map,
-                    sample_points,
+                    self.spatial_average_points,
                     query_time,
                 )
             else:
@@ -3698,6 +3670,7 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
             reference_path_distance=reference_path_distance,
         )
         timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
         auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
 
         instant_sail, port_idx, interval_sail_fraction = classify_timesteps(self.itinerary)
@@ -4105,6 +4078,7 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
             step_distance=np.asarray(step_distance.value),
             segment_dt_h=None,
             timestep_dt_h=timestep_dt_h,
+            time_origin_datetime=time_origin_datetime,
             interval_port_idx=interval_port_idx,
             gen_startup=gen_startup_out,
             gen_shutdown=gen_shutdown_out,
@@ -4148,37 +4122,20 @@ class FixedPathTrajectoryIndexedSpeedEnergyOptimizer:
 
 
 @dataclass
-class FixedPathSmoothInterpolatedSpeedEnergyOptimizer(
-    FixedPathTrajectoryIndexedSpeedEnergyOptimizer
+class FixedPathSpatiallyAveragedSpeedPowerOptimizer(
+    FixedPathTrajectoryIndexedSpeedPowerOptimizer
 ):
     """
-    Fixed-path speed-and-energy optimizer with smoothed trajectory weather.
+    Fixed-path speed-power optimizer with spatially averaged timestep weather.
 
-    The optimization model is identical to FiPSE-TI. Each timestep samples
-    several nearby reference-trajectory positions at the timestep midpoint time
-    and averages the resulting frozen weather values.
-    """
-
-    weather_sampling_mode: str = "smooth_interpolation"
-    smooth_interpolation_sample_count: int = 5
-    optimizer_id: str = FIPSE_TI_SMOOTH
-
-
-@dataclass
-class FixedPathPathAveragedSpeedEnergyOptimizer(
-    FixedPathTrajectoryIndexedSpeedEnergyOptimizer
-):
-    """
-    Fixed-path speed-and-energy optimizer with path-averaged timestep weather.
-
-    The optimization model is identical to FiPSE-TI. Only the frozen weather
+    The optimization model is identical to FiPSPo-TI. Only the frozen weather
     sampler changes: each timestep uses the average weather over fixed
     equidistant points along the full input path.
     """
 
-    weather_sampling_mode: str = "path_average"
-    path_average_sample_count: int = 10
-    optimizer_id: str = FIPSE_PA
+    weather_sampling_mode: str = "spatial_average"
+    spatial_average_sample_count: int = 10
+    optimizer_id: str = FIPSPO_SA
 
 
 @dataclass
@@ -4206,6 +4163,7 @@ class ShortestPathConstantSpeedController:
         start_solve = time.time()
 
         T_future = self.itinerary.nb_timesteps - self.states.timesteps_completed
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
         auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
 
         instant_sail, port_idx, interval_sail_fraction = classify_timesteps(self.itinerary)
@@ -4351,6 +4309,7 @@ class ShortestPathConstantSpeedController:
             step_distance=np.maximum(path_distance[1:] - path_distance[:-1], 0.0),
             segment_dt_h=None,
             timestep_dt_h=timestep_dt_h,
+            time_origin_datetime=time_origin_datetime,
             interval_port_idx=interval_port_idx,
             gen_startup=gen_startup,
             gen_shutdown=gen_shutdown,
@@ -4750,6 +4709,8 @@ class ShortestPath:
         solve_kwargs = {}
         if solver is not None:
             solve_kwargs["solver"] = solver
+        elif log.get_solve_time_limit_seconds() is not None:
+            solve_kwargs["solver"] = cp.MOSEK
 
         solve_with_logging(problem, echo_verbose=verbose, **solve_kwargs)
 
@@ -5122,13 +5083,3 @@ class SavedPath(ShortestPath):
         return self.sol
 
 
-# Legacy import aliases kept for compatibility with old scripts and notebooks.
-JPDSE = JointPathDiscreteSpeedEnergyOptimizer
-JPCSE = JointPathContinuousSpeedEnergyOptimizer
-FPJSE = FixedPathSpaceTimeSpeedEnergyOptimizer
-FR_O = FixedPathTrajectoryIndexedSpeedEnergyOptimizer
-FIPSE_PA_O = FixedPathPathAveragedSpeedEnergyOptimizer
-NaiveController = ShortestPathConstantSpeedController
-_jpcse_normal_wind_inactive_expr = _jopse_c_normal_wind_inactive_expr
-_jpcse_transition_wind_inactive_expr = _jopse_c_transition_wind_inactive_expr
-_jpcse_leg_metrics = _jopse_c_leg_metrics

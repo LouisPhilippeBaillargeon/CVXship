@@ -43,7 +43,7 @@ def test_format_indexed_result_table_includes_numbered_rows():
                 "validation_error_count": "0",
             },
             {
-                "label": "JoPSE-D",
+                "label": "JoPSPo-D",
                 "estimated_cost": "14648.010277233052",
                 "solve_time": "31.461581707000732",
                 "is_valid": "True",
@@ -59,7 +59,7 @@ def test_format_indexed_result_table_includes_numbered_rows():
     assert "[PLOT] Saved solution table" in table
     assert "  1  SPaCS" in table
     assert "13897.808701" in table
-    assert "  2  JoPSE-D" in table
+    assert "  2  JoPSPo-D" in table
     assert "0+2f" in table
     assert "energy_status" not in table
 
@@ -84,6 +84,66 @@ def test_load_selected_solutions_resolves_windows_style_summary_paths(tmp_path):
 
     assert labels == ["Demo solution"]
     assert loaded[0].estimated_cost == pytest.approx(1.23)
+
+
+def test_attach_missing_time_origin_preserves_existing_values():
+    missing = SimpleNamespace()
+    existing = SimpleNamespace(time_origin_datetime="2025-01-01T06:00:00")
+
+    pss._attach_missing_time_origin(
+        [missing, existing],
+        "2025-01-01T03:00:00",
+    )
+
+    assert missing.time_origin_datetime == "2025-01-01T03:00:00"
+    assert existing.time_origin_datetime == "2025-01-01T06:00:00"
+
+
+def test_load_and_attach_weather_override_for_run_uses_manifest(tmp_path):
+    weather_override = {
+        "enabled": True,
+        "start": "2025-01-01T18:00:00",
+        "end": "2025-01-01T21:00:00",
+        "label": "Synthetic dummy local storm",
+    }
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"weather_override": weather_override}),
+        encoding="utf-8",
+    )
+
+    assert pss._load_weather_override_for_run(tmp_path) == weather_override
+
+    sol = SimpleNamespace()
+    pss._attach_missing_weather_override([sol], weather_override)
+
+    assert sol.weather_override == weather_override
+
+
+def test_load_time_origin_for_run_uses_input_snapshot(tmp_path, monkeypatch):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"scenario": {"name": "jan01"}}),
+        encoding="utf-8",
+    )
+
+    captured = {}
+
+    monkeypatch.setattr(pss, "load_map", lambda case_dir: "map")
+
+    def fake_load_itinerary(map_obj, case_dir=None, scenario=None):
+        captured["map"] = map_obj
+        captured["case_dir"] = case_dir
+        captured["scenario"] = scenario
+        return SimpleNamespace(time_points=["2025-01-01T03:00"])
+
+    monkeypatch.setattr(pss, "load_itinerary", fake_load_itinerary)
+
+    assert pss._load_time_origin_for_run(tmp_path) == "2025-01-01T03:00:00"
+    assert captured == {
+        "map": "map",
+        "case_dir": tmp_path / "inputs",
+        "scenario": {"name": "jan01"},
+    }
 
 
 def test_resolve_run_dir_accepts_run_name_and_uses_newest_match(tmp_path, monkeypatch):

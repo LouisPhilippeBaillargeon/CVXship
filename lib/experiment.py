@@ -355,6 +355,12 @@ def save_solution_record(
 
     filename = f"{_slug(key)}.pkl"
     solution_path = ctx.solutions_dir / filename
+    weather_override = getattr(ctx, "weather_override", None)
+    if weather_override is not None:
+        try:
+            setattr(sol, "weather_override", weather_override)
+        except (AttributeError, TypeError):
+            pass
     if save_solutions:
         with open(solution_path, "wb") as f:
             pickle.dump(sol, f)
@@ -366,7 +372,7 @@ def save_solution_record(
         if path_generation not in (None, "")
         else str(getattr(sol, "path_generation", "") or "")
     )
-    row["speed_energy"] = label
+    row["speed_power"] = label
     row["path_generation_time_s"] = _float_or_none(
         path_generation_time_s
         if path_generation_time_s is not None
@@ -375,7 +381,7 @@ def save_solution_record(
     row["trajectory_generation_time_s"] = _float_or_none(
         getattr(ctx, "trajectory_generation_time_s", None)
     )
-    row.update(weather_override_summary_fields(getattr(ctx, "weather_override", None)))
+    row.update(weather_override_summary_fields(weather_override))
     row["solution_file"] = str(Path("solutions") / filename) if save_solutions else ""
     _log_solution_quality(label, sol)
     return row
@@ -420,7 +426,7 @@ def _attach_run_summary_fields(
     for row in rows:
         row = dict(row)
         row.setdefault("path_generation", "")
-        row.setdefault("speed_energy", row.get("label", ""))
+        row.setdefault("speed_power", row.get("label", ""))
         row.setdefault("path_generation_time_s", row.get("trajectory_generation_time_s"))
         if trajectory_time is not None:
             row["trajectory_generation_time_s"] = trajectory_time
@@ -700,7 +706,7 @@ def _int_or_none(value: Any) -> int | None:
 def _write_summary_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     fieldnames = [
         "path_generation",
-        "speed_energy",
+        "speed_power",
         "path_generation_time_s",
         "key",
         "label",

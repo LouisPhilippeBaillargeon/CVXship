@@ -1,3 +1,4 @@
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -107,6 +108,7 @@ def test_weather_override_replaces_not_blends_target_sample():
 
 def test_save_solution_record_marks_synthetic_weather(tmp_path):
     run_dir = tmp_path / "run"
+    weather_override = _base_override()
     ctx = RunContext(
         case_dir=None,
         case_name="synthetic_case",
@@ -118,7 +120,7 @@ def test_save_solution_record_marks_synthetic_weather(tmp_path):
         solutions_dir=run_dir / "solutions",
         cache_dir=run_dir / "cache",
         weather_files={},
-        weather_override=_base_override(),
+        weather_override=weather_override,
     )
     ctx.solutions_dir.mkdir(parents=True)
 
@@ -134,3 +136,8 @@ def test_save_solution_record_marks_synthetic_weather(tmp_path):
     assert row["synthetic_weather"] is True
     assert row["weather_override_kind"] == "synthetic_dummy_local_storm"
     assert row["weather_override_target_sets"] == "0"
+    assert sol.weather_override == weather_override
+
+    with open(ctx.solutions_dir / "spacs.pkl", "rb") as f:
+        saved = pickle.load(f)
+    assert saved.weather_override == weather_override

@@ -29,6 +29,25 @@ from lib.logging_utils import solve_with_logging
 
 eps = 1e-6
 RESISTANCE_BIG_M_SAFETY = 0.5
+SHIP_SPEED_X_LABEL = r"$v_x^{t}$ [m/s]"
+SHIP_SPEED_Y_LABEL = r"$v_y^{t}$ [m/s]"
+SHIP_SPEED_MAG_LABEL = r"$\hat{v}^{t}$ [m/s]"
+WATER_REL_SPEED_MAG_LABEL = r"$\hat{v}^{t}_\text{w}$ [m/s]"
+CALM_WATER_RESISTANCE_LABEL = r"$r^{t}_\text{cw}$ [MN]"
+WIND_RESISTANCE_LABEL = r"$r^{t}_\text{wind}$ [MN]"
+RESISTANCE_COEFFICIENT_LABEL = r"$c_\text{d}(\cdot)$ [-]"
+PROPELLER_ADVANCE_SPEED_LABEL = r"$u^{t}_\text{a}$ [m/s]"
+PROPELLER_THRUST_LABEL = r"$F^{p,t}_\text{prop}$ [MN]"
+PROPELLER_POWER_LABEL = r"$P^{p,t}_\text{prop}$ [MW]"
+PROPELLER_POWER_ERROR_LABEL = r"$\Delta P^{p,t}_\text{prop}$ [MW]"
+SINGLE_FIT_PLOT_TEXT_SIZE = "small"
+
+
+def _single_fit_plot_font_scale(text_size: str | bool = "default") -> float:
+    text_size = normalize_plot_text_size(text_size)
+    if text_size == "default":
+        text_size = SINGLE_FIT_PLOT_TEXT_SIZE
+    return plot_font_scale(text_size)
 
 
 def _require_cvxpy_success(problem, label: str):
@@ -673,8 +692,8 @@ class CalmWaterModel:
         subfolder : str | None
             Optional subfolder inside PLOTS.
         text_size : str
-            Use "default" for IEEE-sized text, or "big" for presentation-sized
-            text matching the previous enlarged plot style.
+            Use "default" or "small" for paper-scaled text, or "big" for
+            presentation-sized text matching the previous enlarged plot style.
         file_format : str
             Deprecated; plots are always saved as compact PDF files.
         pad_inches : float
@@ -683,7 +702,7 @@ class CalmWaterModel:
         if nb_points < 2:
             raise ValueError(f"nb_points must be >= 2, got {nb_points}.")
         text_size = normalize_plot_text_size(text_size)
-        font_scale = plot_font_scale(text_size)
+        font_scale = _single_fit_plot_font_scale(text_size)
 
         # ---------------------------------
         # Fit models if needed
@@ -753,14 +772,14 @@ class CalmWaterModel:
         # ---------------------------------
         # Plot C(v)
         # ---------------------------------
-        evaluated_cd_label = r"evaluated $\tilde{c}_\text{d}$"
+        evaluated_cd_label = r"$\tilde{c}_\text{d}$"
         fig, ax = plt.subplots()
         ax.plot(
             speeds,
             C_values,
             color="0.20",
             linewidth=1.8,
-            label=r"true $c_\text{d}(v)$",
+            label=r"$c_\text{d}(v)$",
             zorder=2,
         )
         ax.axhline(
@@ -773,10 +792,20 @@ class CalmWaterModel:
         )
         _finalize_axis(
             ax,
-            xlabel="Speed relative to water [m/s]",
-            ylabel="Resistance coefficient [-]",
+            xlabel=WATER_REL_SPEED_MAG_LABEL,
+            ylabel=RESISTANCE_COEFFICIENT_LABEL,
         )
-        ax.legend(loc="upper left", frameon=False)
+        ax.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=2,
+            fontsize=10,
+            frameon=False,
+            borderaxespad=0.0,
+            handlelength=1.3,
+            handletextpad=0.35,
+            columnspacing=0.65,
+        )
         _save_and_maybe_show(
             fig,
             "calm_water_C_vs_speed",
@@ -796,7 +825,7 @@ class CalmWaterModel:
             R_true,
             color="0.20",
             linewidth=2.2,
-            label="True resistance",
+            label="Molland",
             zorder=1,
         )
 
@@ -806,7 +835,7 @@ class CalmWaterModel:
             color="tab:blue",
             linestyle=(0, (5, 2)),
             linewidth=1.5,
-            label=evaluated_cd_label,
+            label="Quadratic approximation",
             zorder=3,
         )
 
@@ -817,16 +846,26 @@ class CalmWaterModel:
                 color="tab:orange",
                 linestyle=(0, (1, 2)),
                 linewidth=1.8,
-                label="Convex fit",
+                label="Convex polynomial",
                 zorder=4,
             )
 
         _finalize_axis(
             ax,
-            xlabel="Speed relative to water [m/s]",
-            ylabel="Resistance [MN]",
+            xlabel=WATER_REL_SPEED_MAG_LABEL,
+            ylabel=CALM_WATER_RESISTANCE_LABEL,
         )
-        ax.legend(loc="upper left", frameon=False)
+        ax.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=3,
+            fontsize=10,
+            frameon=False,
+            borderaxespad=0.0,
+            handlelength=1.2,
+            handletextpad=0.35,
+            columnspacing=0.6,
+        )
         _save_and_maybe_show(
             fig,
             "calm_water_resistance_comparison",
@@ -1048,8 +1087,8 @@ class BaseWindModel:
             fig, ax = plt.subplots(figsize=(4.0, 3.2))
             pcm = ax.pcolormesh(x, y, values, shading="auto")
             fig.colorbar(pcm, ax=ax, label="MN")
-            ax.set_xlabel("ship speed x [m/s]")
-            ax.set_ylabel("ship speed y [m/s]")
+            ax.set_xlabel(SHIP_SPEED_X_LABEL)
+            ax.set_ylabel(SHIP_SPEED_Y_LABEL)
             ax.set_aspect("equal", adjustable="box")
             saved_paths.append(
                 _save_tight_pdf(
@@ -1152,7 +1191,7 @@ class BaseWindModel:
             return None
 
         set_ieee_plot_style()
-        font_scale = plot_font_scale(text_size)
+        font_scale = _single_fit_plot_font_scale(text_size)
         fig, ax = plt.subplots(figsize=(5.2, 3.4))
         ax.plot(diag["speed"], diag["true_resistance"], label="True wind resistance")
         ax.plot(
@@ -1161,8 +1200,8 @@ class BaseWindModel:
             linestyle="--",
             label="Convex estimated wind resistance",
         )
-        ax.set_xlabel("ship speed magnitude [m/s]")
-        ax.set_ylabel("wind resistance [MN]")
+        ax.set_xlabel(SHIP_SPEED_MAG_LABEL)
+        ax.set_ylabel(WIND_RESISTANCE_LABEL)
         ax.legend(loc="best", frameon=False)
 
         if filename is None:
@@ -1365,9 +1404,9 @@ class WindModel2D(BaseWindModel):
             )
 
             # ---- Bigger labels ----
-            ax.set_xlabel("vx [m/s]", fontsize=14, labelpad=12)
-            ax.set_ylabel("vy [m/s]", fontsize=14, labelpad=12)
-            ax.set_zlabel("Resistance[MN]", fontsize=14, labelpad=12)
+            ax.set_xlabel(SHIP_SPEED_X_LABEL, fontsize=14, labelpad=12)
+            ax.set_ylabel(SHIP_SPEED_Y_LABEL, fontsize=14, labelpad=12)
+            ax.set_zlabel(WIND_RESISTANCE_LABEL, fontsize=14, labelpad=12)
 
             # Bigger tick labels
             ax.tick_params(axis='both', which='major', labelsize=12)
@@ -2071,8 +2110,8 @@ class WindModelPathAligned2D(BaseWindModel):
                     shading="auto",
                 )
                 fig.colorbar(pcm, ax=ax, label="MN")
-                ax.set_xlabel("ship speed x [m/s]")
-                ax.set_ylabel("ship speed y [m/s]")
+                ax.set_xlabel(SHIP_SPEED_X_LABEL)
+                ax.set_ylabel(SHIP_SPEED_Y_LABEL)
                 ax.set_aspect("equal", adjustable="box")
                 fig.tight_layout()
                 plt.show()
@@ -2202,9 +2241,9 @@ class PropulsionModel:
                 linewidth=0, antialiased=True,
                 label="Real",
             )
-            ax.set_xlabel("Speed [m/s]")
-            ax.set_ylabel("Thrust [MN]")
-            ax.set_zlabel("Power [MW]")
+            ax.set_xlabel(PROPELLER_ADVANCE_SPEED_LABEL)
+            ax.set_ylabel(PROPELLER_THRUST_LABEL)
+            ax.set_zlabel(PROPELLER_POWER_LABEL)
             plt.tight_layout()
             plt.show()
 
@@ -2626,15 +2665,15 @@ class PropulsionModel:
             )
 
             if big_text:
-                cbar.set_label("Power [MW]", fontsize=24, labelpad=20)
+                cbar.set_label(PROPELLER_POWER_LABEL, fontsize=24, labelpad=20)
                 cbar.ax.tick_params(labelsize=18)
-                ax.set_xlabel("Resistance [MN]", fontsize=28, labelpad=20)
-                ax.set_ylabel("Advance Speed [m/s]", fontsize=28, labelpad=20)
+                ax.set_xlabel(PROPELLER_THRUST_LABEL, fontsize=28, labelpad=20)
+                ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL, fontsize=28, labelpad=20)
                 ax.tick_params(axis='both', labelsize=20)
             else:
-                cbar.set_label("Power [MW]")
-                ax.set_xlabel("Resistance [MN]")
-                ax.set_ylabel("Advance Speed [m/s]")
+                cbar.set_label(PROPELLER_POWER_LABEL)
+                ax.set_xlabel(PROPELLER_THRUST_LABEL)
+                ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
 
             filename = title.lower().replace(" ", "_").replace("-", "_")
             _save_and_maybe_show(fig, filename, show, directory=directory or PLOTS)
@@ -2665,15 +2704,15 @@ class PropulsionModel:
 
         cbar = fig.colorbar(heat, ax=ax)
         if big_text:
-            cbar.set_label("error [MW]", fontsize=30)
+            cbar.set_label(PROPELLER_POWER_ERROR_LABEL, fontsize=30)
             cbar.ax.tick_params(labelsize=14)
-            ax.set_xlabel("Resistance [MN]", fontsize=30)
-            ax.set_ylabel("Advance speed [m/s]", fontsize=30)
+            ax.set_xlabel(PROPELLER_THRUST_LABEL, fontsize=30)
+            ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL, fontsize=30)
             ax.tick_params(axis='both', labelsize=20)
         else:
-            cbar.set_label("error [MW]")
-            ax.set_xlabel("Resistance [MN]")
-            ax.set_ylabel("Advance speed [m/s]")
+            cbar.set_label(PROPELLER_POWER_ERROR_LABEL)
+            ax.set_xlabel(PROPELLER_THRUST_LABEL)
+            ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
 
         fig.tight_layout()
         _save_and_maybe_show(fig, "power_fit_error_heatmap", show, directory=directory or PLOTS)
@@ -2714,8 +2753,8 @@ class PropulsionModel:
                 cmap="inferno",
             )
             fig.colorbar(pcm, ax=ax, label=unit)
-            ax.set_xlabel("resistance per propeller [MN]")
-            ax.set_ylabel("advance speed [m/s]")
+            ax.set_xlabel(PROPELLER_THRUST_LABEL)
+            ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
             saved_paths.append(
                 _save_tight_pdf(
                     fig,
@@ -2797,8 +2836,8 @@ class PropulsionModel:
         y_pad = max(0.03 * (y_max - y_min), eps)
         ax.set_xlim(x_min - x_pad, x_max + x_pad)
         ax.set_ylim(y_min - y_pad, y_max + y_pad)
-        ax.set_xlabel("resistance per propeller [MN]")
-        ax.set_ylabel("advance speed [m/s]")
+        ax.set_xlabel(PROPELLER_THRUST_LABEL)
+        ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
         ax.legend(loc="best", frameon=False)
 
         output_dir = Path(directory or PLOTS)
@@ -2887,8 +2926,8 @@ class PropulsionModel:
             vmin=0,
             vmax=1,
         )
-        ax.set_xlabel("Thrust (MN)")
-        ax.set_ylabel("Advance speed ua (m/s)")
+        ax.set_xlabel(PROPELLER_THRUST_LABEL)
+        ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
         fig.colorbar(im, ax=ax, label="physically feasible")
 
         legend_handles = []
@@ -2967,9 +3006,9 @@ class PropulsionModel:
         Z = P_fit[mask].ravel()
 
         ax.plot_trisurf(X, Y, Z)
-        ax.set_xlabel("Thrust (MN)")
-        ax.set_ylabel("Advance speed ua (m/s)")
-        ax.set_zlabel("Fitted power (MW)")
+        ax.set_xlabel(PROPELLER_THRUST_LABEL)
+        ax.set_ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
+        ax.set_zlabel(PROPELLER_POWER_LABEL)
         _scale_figure_text(fig, font_scale=font_scale)
         plt.tight_layout()
         if show:
@@ -2997,8 +3036,8 @@ class PropulsionModel:
 
         fig = plt.figure()
         cs = plt.contourf(Th, S, P_fit, levels=levels)
-        plt.xlabel("Thrust (MN)")
-        plt.ylabel("Advance speed ua (m/s)")
+        plt.xlabel(PROPELLER_THRUST_LABEL)
+        plt.ylabel(PROPELLER_ADVANCE_SPEED_LABEL)
         plt.colorbar(cs, label="MW")
         _scale_figure_text(fig, font_scale=font_scale)
         plt.tight_layout()

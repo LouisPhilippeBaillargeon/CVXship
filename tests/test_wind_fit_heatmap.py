@@ -9,8 +9,13 @@ matplotlib.use("Agg", force=True)
 from lib import models as models_module
 from lib.models import (
     BaseWindModel,
+    CalmWaterModel,
     FitRange,
+    PROPELLER_ADVANCE_SPEED_LABEL,
+    PROPELLER_THRUST_LABEL,
     PropulsionModel,
+    SHIP_SPEED_X_LABEL,
+    SHIP_SPEED_Y_LABEL,
     _fit_abs_error_summary,
     _fit_average_abs_value_summary,
 )
@@ -28,6 +33,49 @@ def _wind_model():
             max_prop_power=10.0,
         ),
     )
+
+
+def test_calm_water_resistance_comparison_uses_paper_legend_labels(tmp_path, monkeypatch):
+    model = object.__new__(CalmWaterModel)
+    model.ship = SimpleNamespace(
+        info=SimpleNamespace(max_speed=10.0, rho_water=1025.0),
+        hull=SimpleNamespace(total_wet_area=100.0),
+    )
+    model.fit_range = FitRange(
+        min_speed=1.0,
+        max_speed=3.0,
+        min_resistance=0.0,
+        max_resistance=1.0,
+        min_prop_power=0.0,
+        max_prop_power=1.0,
+    )
+    model.res_coeffs = np.array([0.0, 0.1, 0.2, 0.0, 0.0])
+    model.constant_speed_baseline_average_speed = lambda: 2.0
+    model.compute_C = lambda speed: 0.01 + 0.001 * float(speed)
+    model.compute_resistance = lambda speed: 0.02 * float(speed) ** 2
+    captured = {}
+
+    def fake_save(fig, name, show=False, directory=None, **kwargs):
+        if name == "calm_water_resistance_comparison":
+            captured["labels"] = [
+                text.get_text()
+                for text in fig.axes[0].get_legend().get_texts()
+            ]
+        models_module.plt.close(fig)
+
+    monkeypatch.setattr(models_module, "_save_and_maybe_show", fake_save)
+
+    model.plot_calm_water_models_ieee(
+        nb_points=3,
+        fit_if_needed=False,
+        output_root=tmp_path,
+    )
+
+    assert captured["labels"] == [
+        "Molland",
+        "Quadratic approximation",
+        "Convex polynomial",
+    ]
 
 
 def test_records_and_saves_worst_and_best_wind_fit_heatmaps(tmp_path):
@@ -116,7 +164,7 @@ def test_wind_fit_heatmap_subplots_have_no_titles(tmp_path, monkeypatch):
     model.plot_worst_fit_heatmaps(directory=tmp_path, filename="worst_wind_fit")
 
     assert captured_titles == []
-    assert ("ship speed x [m/s]", "ship speed y [m/s]") in captured_axis_labels
+    assert (SHIP_SPEED_X_LABEL, SHIP_SPEED_Y_LABEL) in captured_axis_labels
 
 
 def test_wind_fit_report_uses_worst_time_set_values():
@@ -162,6 +210,35 @@ def test_wind_fit_heatmap_plot_returns_none_without_record(tmp_path):
     assert _wind_model().plot_best_fit_heatmaps(directory=tmp_path) is None
     assert _wind_model().plot_worst_fit_lineplot(directory=tmp_path) is None
     assert _wind_model().plot_best_fit_lineplot(directory=tmp_path) is None
+
+
+def test_wind_fit_lineplots_use_small_default_text_for_single_figure(tmp_path, monkeypatch):
+    model = _wind_model()
+    speeds = np.array([1.0, 2.0, 3.0])
+    model._record_worst_fit_lineplot(
+        max_abs_error=0.2,
+        combination="set 0, timestep 0",
+        speed=speeds,
+        true_resistance=np.array([0.1, 0.2, 0.3]),
+        convex_resistance=np.array([0.3, 0.4, 0.5]),
+        abs_error=np.full_like(speeds, 0.2),
+    )
+    captured = {}
+
+    def fake_save(fig, path, show=False, *, top=0.9, pad_inches=0.02, font_scale=1.0):
+        captured["font_scale"] = font_scale
+        models_module.plt.close(fig)
+        return path
+
+    monkeypatch.setattr(models_module, "_save_tight_pdf", fake_save)
+
+    path = model.plot_worst_fit_lineplot(
+        directory=tmp_path,
+        filename="worst_wind_fit_1d",
+    )
+
+    assert path == tmp_path / "worst_wind_fit_1d.pdf"
+    assert captured["font_scale"] == pytest.approx(models_module.plot_font_scale("small"))
 
 
 def test_records_and_saves_worst_and_best_wind_fit_lineplots(tmp_path):
@@ -254,7 +331,7 @@ def test_propulsion_power_fit_heatmap_subplots_have_no_titles(tmp_path, monkeypa
     model.plot_power_fit_heatmaps_pdf(directory=tmp_path, filename="propulsion_fit")
 
     assert captured_titles == []
-    assert ("resistance per propeller [MN]", "advance speed [m/s]") in captured_axis_labels
+    assert (PROPELLER_THRUST_LABEL, PROPELLER_ADVANCE_SPEED_LABEL) in captured_axis_labels
 
 
 def test_propulsion_fit_report_uses_power_fit_domain():

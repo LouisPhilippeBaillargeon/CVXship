@@ -2,10 +2,11 @@ name = "westend-southport"
 description = "WestEnd to Southport Gulf Stream detour route case."
 
 [run]
-dimensions = "both"
+dimensions = "2D"
 new_ship = true
 new_weather = true
 solver_verbose = false
+solve_time_limit_hours = 12
 unit_commitment = false
 ordered_sets = false
 

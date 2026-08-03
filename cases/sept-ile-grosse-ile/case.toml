@@ -2,10 +2,11 @@ name = "sept-ile-grande-entree"
 description = "Sept-Ile to Grande-Entree speed-restricted route case."
 
 [run]
-dimensions = "both"
+dimensions = "2D"
 new_ship = true
 new_weather = true
 solver_verbose = false
+solve_time_limit_hours = 12
 unit_commitment = false
 ordered_sets = false
 
@@ -34,8 +35,8 @@ weather_variant = "may01"
 
 [[scenario]]
 name = "jun01"
-departure_date = "2025-06-01"
-weather_variant = "jun01"
+departure_date = "2025-05-31"
+weather_variant = "may31"
 
 [[scenario]]
 name = "jun28"

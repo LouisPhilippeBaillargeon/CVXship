@@ -8,23 +8,19 @@ ALL_OPTIMIZERS = "all"
 
 SPACS = "spacs"
 GREEDY = "greedy"
-FIPSE_ST = "fipse_st"
-FIPSE_TI = "fipse_ti"
-FIPSE_TI_SMOOTH = "fipse_ti_smooth"
-FIPSE_PA = "fipse_pa"
-JOPSE_D = "jopse_d"
-JOPSE_C_DEPARTURE = "jopse_c_departure"
-JOPSE_C_TRANSITION = "jopse_c_transition"
+FIPSPO_SA = "fipspo_sa"
+FIPSPO_TI = "fipspo_ti"
+FIPSPO_ST = "fipspo_st"
+JOPSPO_C = "jopspo_c"
+JOPSPO_D = "jopspo_d"
 
 BASELINE_IDS = (SPACS, GREEDY)
 SELECTABLE_OPTIMIZER_IDS = (
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
-    FIPSE_PA,
-    FIPSE_ST,
-    JOPSE_D,
-    JOPSE_C_DEPARTURE,
-    JOPSE_C_TRANSITION,
+    FIPSPO_SA,
+    FIPSPO_TI,
+    FIPSPO_ST,
+    JOPSPO_C,
+    JOPSPO_D,
 )
 
 
@@ -44,11 +40,8 @@ OPTIMIZER_NAMES = {
         formal_name="Shortest-Path Constant-Speed Baseline Controller",
         class_name="ShortestPathConstantSpeedController",
         aliases=(
-            "naive",
-            "naive_controller",
-            "Naive Controller",
-            "ShortestPathConstantSpeedController",
-            "Shortest-Path Constant-Speed Baseline Controller",
+            "SPaCS baseline",
+            "shortest-path constant-speed",
         ),
     ),
     GREEDY: OptimizerName(
@@ -56,143 +49,44 @@ OPTIMIZER_NAMES = {
         display_label="Greedy",
         formal_name="Greedy Energy-Dispatch Controller",
         class_name="GreedyEnergyDispatchController",
-        aliases=(
-            "Greedy Controller",
-            "GreedyController",
-            "GreedyEnergyDispatchController",
-            "Greedy Energy-Dispatch Controller",
-        ),
     ),
-    FIPSE_ST: OptimizerName(
-        id=FIPSE_ST,
-        display_label="FiPSE-ST",
-        formal_name="Fixed-Path Speed-and-Energy Optimizer with Space-Time Weather",
-        class_name="FixedPathSpaceTimeSpeedEnergyOptimizer",
-        aliases=(
-            "FPJSE",
-            "fpjse",
-            "Fixed Path Joint Speed Energy",
-            "FixedPathSpaceTimeSpeedEnergyOptimizer",
-            "Fixed-Path Speed-and-Energy Optimizer with Space-Time Weather",
-            "FiPSE ST",
-            "FiPSE-ST",
-        ),
-    ),
-    FIPSE_TI: OptimizerName(
-        id=FIPSE_TI,
-        display_label="FiPSE-TI",
+    FIPSPO_SA: OptimizerName(
+        id=FIPSPO_SA,
+        display_label="FiPSPo-SA",
         formal_name=(
-            "Fixed-Path Speed-and-Energy Optimizer with "
-            "Trajectory-Indexed Weather"
+            "Fixed-Path Speed-Power Optimization with Spatially Averaged "
+            "Environmental Conditions"
         ),
-        class_name="FixedPathTrajectoryIndexedSpeedEnergyOptimizer",
-        aliases=(
-            "FR_O",
-            "fr_o",
-            "Fixed Route Optimizer",
-            "Fixed Path Optimizer",
-            "FixedPathTrajectoryIndexedSpeedEnergyOptimizer",
-            "Fixed-Path Speed-and-Energy Optimizer with Trajectory-Indexed Weather",
-            "FiPSE TI",
-            "FiPSE-TI",
-        ),
+        class_name="FixedPathSpatiallyAveragedSpeedPowerOptimizer",
+        aliases=("FiPSPo SA",),
     ),
-    FIPSE_TI_SMOOTH: OptimizerName(
-        id=FIPSE_TI_SMOOTH,
-        display_label="FiPSE-TI-SI",
-        formal_name=(
-            "Fixed-Path Speed-and-Energy Optimizer with "
-            "Smooth-Interpolated Trajectory Weather"
-        ),
-        class_name="FixedPathSmoothInterpolatedSpeedEnergyOptimizer",
-        aliases=(
-            "FixedPathSmoothInterpolatedSpeedEnergyOptimizer",
-            "Fixed-Path Speed-and-Energy Optimizer with Smooth-Interpolated Trajectory Weather",
-            "Fixed Path Smooth Interpolated Weather",
-            "smooth_interpolation",
-            "smooth interpolation",
-            "fipse_smooth_interpolation",
-            "fipse_ti_smooth_interpolation",
-            "fipse_ti_smooth",
-            "FiPSE TI smooth",
-            "FiPSE-TI smooth",
-            "FiPSE-TI-SI",
-        ),
+    FIPSPO_TI: OptimizerName(
+        id=FIPSPO_TI,
+        display_label="FiPSPo-TI",
+        formal_name="Fixed-Path Speed-Power Optimization, Trajectory-Indexed Environment",
+        class_name="FixedPathTrajectoryIndexedSpeedPowerOptimizer",
+        aliases=("FiPSPo TI",),
     ),
-    FIPSE_PA: OptimizerName(
-        id=FIPSE_PA,
-        display_label="FiPSE-PA",
-        formal_name=(
-            "Fixed-Path Speed-and-Energy Optimizer with "
-            "Path-Averaged Weather"
-        ),
-        class_name="FixedPathPathAveragedSpeedEnergyOptimizer",
-        aliases=(
-            "FixedPathPathAveragedSpeedEnergyOptimizer",
-            "Fixed-Path Speed-and-Energy Optimizer with Path-Averaged Weather",
-            "Fixed Path Path-Averaged Weather",
-            "Fixed Path Path Averaged Weather",
-            "fipse_path_average",
-            "fipse_path_averaged",
-            "path_average",
-            "path_averaged",
-            "FiPSE PA",
-            "FiPSE-PA",
-        ),
+    FIPSPO_ST: OptimizerName(
+        id=FIPSPO_ST,
+        display_label="FiPSPo-ST",
+        formal_name="Fixed-Path Speed-Power Optimization, Space-Time Environment",
+        class_name="FixedPathSpaceTimeSpeedPowerOptimizer",
+        aliases=("FiPSPo ST",),
     ),
-    JOPSE_D: OptimizerName(
-        id=JOPSE_D,
-        display_label="JoPSE-D",
-        formal_name="Joint Path-Speed-and-Energy Optimizer, Discrete-Speed",
-        class_name="JointPathDiscreteSpeedEnergyOptimizer",
-        aliases=(
-            "JPDSE",
-            "jpdse",
-            "Joint Path Discrete-Speed Energy",
-            "JointPathDiscreteSpeedEnergyOptimizer",
-            "Joint Path-Speed-and-Energy Optimizer, Discrete-Speed",
-            "JoPSE D",
-            "JoPSE-D",
-        ),
+    JOPSPO_C: OptimizerName(
+        id=JOPSPO_C,
+        display_label="JoPSPo-C",
+        formal_name="Joint Path-Speed-Power Optimization, Continuous-Speed",
+        class_name="JointPathContinuousSpeedPowerOptimizer",
+        aliases=("JoPSPo C",),
     ),
-    JOPSE_C_DEPARTURE: OptimizerName(
-        id=JOPSE_C_DEPARTURE,
-        display_label="JoPSE-C",
-        formal_name="Joint Path-Speed-and-Energy Optimizer, Continuous-Speed",
-        class_name="JointPathContinuousSpeedEnergyOptimizer",
-        aliases=(
-            "JPCSE",
-            "jpcse",
-            "JPCSE_departure_wind",
-            "jpcse_departure_wind",
-            "JPCSE departure",
-            "jopse_c",
-            "jopse_c_departure",
-            "JoPSE C",
-            "JoPSE-C",
-            "jopsecdepartureweather",
-            "JoPSE-C departure",
-            "jointpathspeedandenergyoptimizercontinuousspeedwithdepartureweather",
-        ),
-    ),
-    JOPSE_C_TRANSITION: OptimizerName(
-        id=JOPSE_C_TRANSITION,
-        display_label="JoPSE-C (transition weather)",
-        formal_name=(
-            "Joint Path-Speed-and-Energy Optimizer, Continuous-Speed "
-            "with Transition Weather"
-        ),
-        class_name="JointPathContinuousSpeedEnergyOptimizer",
-        aliases=(
-            "JPCSE_transit_wind",
-            "jpcse_transit_wind",
-            "JPCSE transition",
-            "JPCSE transit",
-            "jopse_c_transition",
-            "jopse_c_transit",
-            "JoPSE-C transition",
-            "JoPSE-C transit",
-        ),
+    JOPSPO_D: OptimizerName(
+        id=JOPSPO_D,
+        display_label="JoPSPo-D",
+        formal_name="Joint Path-Speed-Power Optimization, Discrete-Speed",
+        class_name="JointPathDiscreteSpeedPowerOptimizer",
+        aliases=("JoPSPo D",),
     ),
 }
 

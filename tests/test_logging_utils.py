@@ -2,6 +2,7 @@ import sys
 from types import SimpleNamespace
 
 import cvxpy as cp
+import pytest
 
 from lib import logging_utils as log
 from lib.experiment import _log_solution_quality, summarize_solution
@@ -114,6 +115,52 @@ def test_solver_output_mirrors_to_console_when_solver_verbose_true(tmp_path, cap
     assert "CVXPY" in capsys.readouterr().out
 
 
+def test_solve_time_limit_hours_option_converts_to_seconds():
+    assert log.solve_time_limit_seconds_from_options({"solve_time_limit_hours": 12}) == 43200.0
+    assert log.solve_time_limit_seconds_from_options({"solve_time_limit_minutes": 2.5}) == 150.0
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "many"])
+def test_solve_time_limit_option_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="solve_time_limit_hours"):
+        log.solve_time_limit_seconds_from_options({"solve_time_limit_hours": value})
+
+
+def test_default_solve_time_limit_adds_mosek_params_only_for_mosek():
+    previous = log.get_solve_time_limit_seconds()
+    try:
+        log.set_solve_time_limit_seconds(43200)
+
+        mosek_kwargs = log._solve_kwargs_with_default_time_limit({"solver": "MOSEK"})
+        assert mosek_kwargs["mosek_params"] == {
+            "MSK_DPAR_OPTIMIZER_MAX_TIME": 43200.0,
+            "MSK_DPAR_MIO_MAX_TIME": 43200.0,
+        }
+
+        clarabel_kwargs = log._solve_kwargs_with_default_time_limit({"solver": cp.CLARABEL})
+        assert "mosek_params" not in clarabel_kwargs
+    finally:
+        log.set_solve_time_limit_seconds(previous)
+
+
+def test_default_solve_time_limit_preserves_explicit_mosek_params():
+    previous = log.get_solve_time_limit_seconds()
+    try:
+        log.set_solve_time_limit_seconds(43200)
+
+        kwargs = log._solve_kwargs_with_default_time_limit(
+            {
+                "solver": "MOSEK",
+                "mosek_params": {"MSK_DPAR_OPTIMIZER_MAX_TIME": 10},
+            }
+        )
+
+        assert kwargs["mosek_params"]["MSK_DPAR_OPTIMIZER_MAX_TIME"] == 10
+        assert kwargs["mosek_params"]["MSK_DPAR_MIO_MAX_TIME"] == 43200.0
+    finally:
+        log.set_solve_time_limit_seconds(previous)
+
+
 def test_solution_warning_summary_filters_tiny_battery_command_adjustments(tmp_path):
     warnings_errors_log = tmp_path / "warnings_errors.log"
     sol = SimpleNamespace(
@@ -139,7 +186,7 @@ def test_solution_warning_summary_filters_tiny_battery_command_adjustments(tmp_p
         failure_reason="",
     )
 
-    row = summarize_solution("fipse_ti", "FiPSE-TI", sol)
+    row = summarize_solution("fipspo_ti", "FiPSPo-TI", sol)
     assert row["validation_warning_count"] == 1
 
     log.configure_run_logging(
@@ -148,7 +195,7 @@ def test_solution_warning_summary_filters_tiny_battery_command_adjustments(tmp_p
         console_verbose=False,
     )
     try:
-        _log_solution_quality("FiPSE-TI", sol)
+        _log_solution_quality("FiPSPo-TI", sol)
     finally:
         log.shutdown_run_logging()
 
@@ -184,7 +231,7 @@ def test_fit_warning_log_includes_bound_side_and_recommendation(tmp_path):
         console_verbose=False,
     )
     try:
-        _log_solution_quality("FiPSE-TI", sol)
+        _log_solution_quality("FiPSPo-TI", sol)
     finally:
         log.shutdown_run_logging()
 

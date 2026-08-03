@@ -6,21 +6,18 @@ import pytest
 from lib import logging_utils as log
 from lib.load_params import load_itinerary
 from lib.optimizer_names import (
-    FIPSE_PA,
-    FIPSE_ST,
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
-    JOPSE_C_DEPARTURE,
+    FIPSPO_SA,
+    FIPSPO_ST,
+    FIPSPO_TI,
+    JOPSPO_C,
     canonicalize_optimizer_label,
 )
 from optimize import (
     FIT_ERROR_REPORT_COLUMNS,
-    FIPSE_TI_ITERATIONS_DEFAULT,
-    FIPSE_TI_SMOOTH_SAMPLE_COUNT_DEFAULT,
+    FIPSPO_TI_ITERATIONS_DEFAULT,
     _best_feasible_iteration_record,
     _expected_optimizer_keys,
-    _fipse_ti_iteration_count,
-    _fipse_ti_smooth_sample_count,
+    _fipspo_ti_iteration_count,
     _fit_range_factor_options,
     _format_result_table,
     _parse_args,
@@ -70,26 +67,15 @@ def test_optimize_accepts_saved_path_generator_flag():
     assert args.path_generator == "saved"
 
 
-def test_fipse_ti_iterations_default_and_case_toml_override():
-    assert _fipse_ti_iteration_count({}) == FIPSE_TI_ITERATIONS_DEFAULT
-    assert _fipse_ti_iteration_count({"fipse_ti_iterations": 3}) == 3
-
-
-def test_fipse_ti_smooth_sample_count_default_and_case_toml_override():
-    assert _fipse_ti_smooth_sample_count({}) == FIPSE_TI_SMOOTH_SAMPLE_COUNT_DEFAULT
-    assert _fipse_ti_smooth_sample_count({"fipse_ti_smooth_sample_count": 3}) == 3
+def test_fipspo_ti_iterations_default_and_case_toml_override():
+    assert _fipspo_ti_iteration_count({}) == FIPSPO_TI_ITERATIONS_DEFAULT
+    assert _fipspo_ti_iteration_count({"fipspo_ti_iterations": 3}) == 3
 
 
 @pytest.mark.parametrize("value", [0, -1, True, "many"])
-def test_fipse_ti_iterations_rejects_invalid_values(value):
-    with pytest.raises(ValueError, match="fipse_ti_iterations"):
-        _fipse_ti_iteration_count({"fipse_ti_iterations": value})
-
-
-@pytest.mark.parametrize("value", [0, -1, 2, True, "many"])
-def test_fipse_ti_smooth_sample_count_rejects_invalid_values(value):
-    with pytest.raises(ValueError, match="fipse_ti_smooth_sample_count"):
-        _fipse_ti_smooth_sample_count({"fipse_ti_smooth_sample_count": value})
+def test_fipspo_ti_iterations_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="fipspo_ti_iterations"):
+        _fipspo_ti_iteration_count({"fipspo_ti_iterations": value})
 
 
 @pytest.mark.parametrize(
@@ -148,42 +134,49 @@ def test_path_options_accept_shortest_from_case_toml(tmp_path):
 
 
 def test_optimize_accepts_short_optimizer_flag():
-    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--o", "FPJSE"])
+    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--o", "fipspo_st"])
 
-    assert args.optimizer == FIPSE_ST
-
-
-def test_optimize_accepts_path_average_optimizer_alias():
-    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--o", "FiPSE-PA"])
-
-    assert args.optimizer == FIPSE_PA
+    assert args.optimizer == FIPSPO_ST
 
 
-def test_optimize_accepts_smooth_interpolation_optimizer_alias():
-    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--o", "smooth_interpolation"])
+def test_optimize_accepts_spatial_average_optimizer_alias():
+    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--o", "FiPSPo-SA"])
 
-    assert args.optimizer == FIPSE_TI_SMOOTH
+    assert args.optimizer == FIPSPO_SA
 
 
-def test_default_expected_optimizers_include_path_average_benchmark():
+@pytest.mark.parametrize("optimizer_name", ["smooth_interpolation", "FiPSPo-TI-SI", "jopspo_c_transition"])
+def test_optimize_rejects_removed_optimizer_names(optimizer_name):
+    with pytest.raises(SystemExit):
+        _parse_args(["--case", "cases/sept-iles-gaspe", "--o", optimizer_name])
+
+
+def test_default_expected_optimizers_include_spatial_average_benchmark():
     args = _parse_args(["--case", "cases/sept-iles-gaspe"])
 
     keys = _expected_optimizer_keys(args, {})
 
-    assert FIPSE_TI_SMOOTH in keys
-    assert FIPSE_PA in keys
-    assert keys.index(FIPSE_TI) < keys.index(FIPSE_TI_SMOOTH)
-    assert keys.index(FIPSE_TI_SMOOTH) < keys.index(FIPSE_PA) < keys.index(FIPSE_ST)
+    assert FIPSPO_SA in keys
+    assert keys.index(FIPSPO_TI) < keys.index(FIPSPO_SA) < keys.index(FIPSPO_ST)
 
 
 def test_optimize_normalizes_optimizer_alias():
-    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--optimizer", "jpcse"])
+    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--optimizer", "jopspo_c"])
 
-    assert args.optimizer == JOPSE_C_DEPARTURE
+    assert args.optimizer == JOPSPO_C
 
 
-def test_legacy_jopse_c_departure_label_displays_plainly():
-    assert canonicalize_optimizer_label("jopsecdepartureweather") == "JoPSE-C"
+@pytest.mark.parametrize(
+    "article_label",
+    ["FiPSPo-SA", "FiPSPo-TI", "FiPSPo-ST", "JoPSPo-C", "JoPSPo-D", "SPaCS"],
+)
+def test_article_method_labels_canonicalize(article_label):
+    assert canonicalize_optimizer_label(article_label) == article_label
+
+
+@pytest.mark.parametrize("removed_label", ["FiPSPo-PA", "FiPSPo-TI-SI", "JoPSPo-C transition"])
+def test_removed_method_labels_are_not_canonicalized(removed_label):
+    assert canonicalize_optimizer_label(removed_label) == removed_label
 
 
 def test_fit_range_factors_can_be_overridden_from_case_options():
@@ -240,7 +233,7 @@ def test_format_result_table_includes_solution_statuses():
     lines = _format_result_table(
         [
             {
-                "label": "FiPSE-TI",
+                "label": "FiPSPo-TI",
                 "estimated_cost": 123.456789,
                 "solve_time": 4.2,
                 "zone_membership_binary_count": 42,
@@ -251,7 +244,7 @@ def test_format_result_table_includes_solution_statuses():
                 "validation_error_count": 0,
             },
             {
-                "label": "JoPSE-D",
+                "label": "JoPSPo-D",
                 "estimated_cost": None,
                 "solve_time": None,
                 "zone_membership_binary_count": 0,
@@ -268,16 +261,16 @@ def test_format_result_table_includes_solution_statuses():
     assert "[RESULTS] Run result table" in table
     assert "zone_bins" in table
     assert "42" in table
-    assert "FiPSE-TI" in table
+    assert "FiPSPo-TI" in table
     assert "123.456789" in table
     assert "0+1f" in table
-    assert "JoPSE-D" in table
+    assert "JoPSPo-D" in table
     assert "invalid" in table
     assert "infeasible" in table
     assert "energy_status" not in table
 
 
-def test_best_fipse_ti_iteration_ignores_infeasible_but_allows_warnings():
+def test_best_fipspo_ti_iteration_ignores_infeasible_but_allows_warnings():
     records = [
         {
             "iteration": 1,

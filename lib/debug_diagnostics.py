@@ -7,13 +7,11 @@ import numpy as np
 
 from lib.models import WindModel1D
 from lib.optimizer_names import (
-    FIPSE_PA,
-    FIPSE_ST,
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
-    JOPSE_C_DEPARTURE,
-    JOPSE_C_TRANSITION,
-    JOPSE_D,
+    FIPSPO_SA,
+    FIPSPO_ST,
+    FIPSPO_TI,
+    JOPSPO_C,
+    JOPSPO_D,
     normalize_optimizer_id,
 )
 from lib import logging_utils as log
@@ -445,14 +443,14 @@ def record_optimizer_debug(optimizer_name: str, runner, ctx: Dict[str, Any]) -> 
         mode = raw_mode
     eval_by_t = _eval_exact_and_fit(report, runner, _eval_weather_samples(runner, runner.sol, ctx.get("nc_sources")))
 
-    if mode == JOPSE_D:
-        _record_jopse_d(report, runner, ctx, eval_by_t)
-    elif mode in {JOPSE_C_DEPARTURE, JOPSE_C_TRANSITION}:
-        _record_jopse_c(report, runner, ctx, eval_by_t)
-    elif mode == FIPSE_ST:
-        _record_fipse_st(report, runner, ctx, eval_by_t)
-    elif mode in {FIPSE_TI, FIPSE_TI_SMOOTH, FIPSE_PA}:
-        _record_fipse_ti(report, runner, ctx, eval_by_t)
+    if mode == JOPSPO_D:
+        _record_jopspo_d(report, runner, ctx, eval_by_t)
+    elif mode == JOPSPO_C:
+        _record_jopspo_c(report, runner, ctx, eval_by_t)
+    elif mode == FIPSPO_ST:
+        _record_fipspo_st(report, runner, ctx, eval_by_t)
+    elif mode in {FIPSPO_TI, FIPSPO_SA}:
+        _record_fipspo_ti(report, runner, ctx, eval_by_t)
     else:
         report.note(f"unknown diagnostics mode {raw_mode}")
 
@@ -475,7 +473,7 @@ def _record_resistance_comparison(
         report.add(f"compare.{prefix}_op_minus_fit_evaluator_weather_speed", op_value - eval_values[f"{prefix}_fit"])
 
 
-def _record_jopse_d(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
+def _record_jopspo_d(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
     set_selection = _value(ctx["set_selection"])
     wind_res = _value(ctx["wind_resistance"])
     calm_res = _value(ctx["calm_water_resistance"])
@@ -505,7 +503,7 @@ def _record_jopse_d(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], e
             _record_resistance_comparison(report, "calm", calm_res[t, h], fit_calm, exact_calm, eval_values)
 
 
-def _record_jopse_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
+def _record_jopspo_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
     set_selection = _value(ctx["set_selection"])
     wind_res = _value(ctx["wind_resistance"])
     calm_res = _value(ctx["calm_water_resistance"])
@@ -590,7 +588,7 @@ def _record_jopse_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], e
         _record_resistance_comparison(report, "calm", calm_res[t], fit_calm, exact_calm, eval_values)
 
 
-def _record_fipse_st(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
+def _record_fipspo_st(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
     path_set_selection = _value(ctx["path_set_selection"])
     wind_res = _value(ctx["wind_resistance"])
     calm_res = _value(ctx["calm_water_resistance"])
@@ -642,7 +640,7 @@ def _record_fipse_st(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], 
         _record_resistance_comparison(report, "calm", calm_res[t], fit_calm, exact_calm, eval_values)
 
 
-def _record_fipse_ti(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
+def _record_fipspo_ti(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], eval_by_t: Dict[int, Dict[str, float]]) -> None:
     wind_res = _value(ctx["wind_resistance"])
     calm_res = _value(ctx["calm_water_resistance"])
     speed = _value(ctx["speed_mag"])
@@ -670,9 +668,3 @@ def _record_fipse_ti(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], 
         _record_resistance_comparison(report, "wind", wind_res[t], fit_wind, exact_wind, eval_values)
         _record_resistance_comparison(report, "calm", calm_res[t], fit_calm, exact_calm, eval_values)
 
-
-# Legacy private helper aliases kept for notebooks and older tests.
-_record_djpe = _record_jopse_d
-_record_cjpe = _record_jopse_c
-_record_fr_tso = _record_fipse_st
-_record_fr_o = _record_fipse_ti

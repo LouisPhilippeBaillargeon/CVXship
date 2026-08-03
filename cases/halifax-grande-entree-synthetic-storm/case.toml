@@ -6,6 +6,7 @@ dimensions = "both"
 new_ship = true
 new_weather = true
 solver_verbose = false
+solve_time_limit_hours = 12
 unit_commitment = false
 ordered_sets = true
 scenarios = ["jan01_synthetic_storm"]

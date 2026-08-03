@@ -7,7 +7,7 @@ import benchmark_sept_ile_boundary as boundary
 from benchmark_sept_ile_boundary import _best_summary_rows, _select_better_attempt
 from lib.experiment import RunContext
 from lib.load_params import load_itinerary, load_map, load_ship, load_states
-from lib.optimizer_names import FIPSE_PA, FIPSE_ST, FIPSE_TI, FIPSE_TI_SMOOTH
+from lib.optimizer_names import FIPSPO_SA, FIPSPO_ST, FIPSPO_TI
 from lib.sept_ile_boundary_routes import (
     build_boundary_entry_points,
     build_boundary_routes,
@@ -24,11 +24,6 @@ def test_boundary_benchmark_accepts_optimize_style_plot_flags():
     assert args.save_plots is False
     assert args.show_plots is True
     assert args.plot_text_size == "big"
-
-
-def test_boundary_benchmark_accepts_smooth_interpolation_optimizer_alias():
-    assert boundary._parse_optimizer_ids("smooth_interpolation") == (FIPSE_TI_SMOOTH,)
-    assert FIPSE_TI_SMOOTH in boundary._parse_optimizer_ids("all")
 
 
 def test_sept_ile_boundary_corner_ids_match_current_case_geometry():
@@ -100,7 +95,7 @@ def test_best_attempt_prefers_valid_solution_before_cost():
     assert best is valid_lower
 
 
-def test_fipse_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch):
+def test_fipspo_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch):
     created_runners = []
 
     class FakeFipseTiRunner:
@@ -146,7 +141,7 @@ def test_fipse_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch
             T_future=2,
         )
 
-    monkeypatch.setitem(boundary.OPTIMIZER_CLASSES, FIPSE_TI, FakeFipseTiRunner)
+    monkeypatch.setitem(boundary.OPTIMIZER_CLASSES, FIPSPO_TI, FakeFipseTiRunner)
     monkeypatch.setattr(boundary, "_evaluate_solution", fake_evaluate_solution)
 
     route = SimpleNamespace(
@@ -164,7 +159,7 @@ def test_fipse_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch
     )
 
     attempt = boundary._run_optimizer_attempt(
-        optimizer_id=FIPSE_TI,
+        optimizer_id=FIPSPO_TI,
         route=route,
         map_obj=SimpleNamespace(),
         itinerary=SimpleNamespace(),
@@ -193,7 +188,7 @@ def test_fipse_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch
         ),
         solver_verbose=False,
         unit_commitment=True,
-        fipse_ti_iterations=3,
+        fipspo_ti_iterations=3,
     )
 
     runner = created_runners[0]
@@ -204,8 +199,8 @@ def test_fipse_ti_boundary_attempt_iterates_reference_and_keeps_best(monkeypatch
 
     assert attempt["row"]["status"] == "evaluated"
     assert attempt["solution"].estimated_cost == 8.0
-    assert attempt["solution"].fipse_ti_best_iteration == 2
-    assert attempt["solution"].fipse_ti_completed_iterations == 3
+    assert attempt["solution"].fipspo_ti_best_iteration == 2
+    assert attempt["solution"].fipspo_ti_completed_iterations == 3
     assert attempt["row"]["evaluated_cost"] == 8.0
     assert attempt["row"]["solve_time_s"] == 3.0
     assert attempt["row"]["optimizer_weather_fit_time_s"] == 0.75
@@ -232,7 +227,7 @@ def test_best_summary_total_time_accounts_for_all_attempts(tmp_path):
         estimated_cost=10.0,
         solve_time=3.0,
         zone_membership_binary_count=0,
-        first_stage_optimizer="FiPSE-TI",
+        first_stage_optimizer="FiPSPo-TI",
         solver_status="optimal",
         is_valid=True,
     )
@@ -265,17 +260,17 @@ def test_best_summary_total_time_accounts_for_all_attempts(tmp_path):
 
     _summary_rows, best_rows = _best_summary_rows(
         run_context=ctx,
-        optimizer_ids=(FIPSE_TI,),
+        optimizer_ids=(FIPSPO_TI,),
         best_attempts={
-            FIPSE_TI: {
+            FIPSPO_TI: {
                 "row": attempt_rows[1],
                 "solution": best_solution,
             }
         },
         attempts_by_optimizer={
-            FIPSE_TI: attempt_rows,
-            FIPSE_PA: [],
-            FIPSE_ST: [],
+            FIPSPO_TI: attempt_rows,
+            FIPSPO_SA: [],
+            FIPSPO_ST: [],
         },
         save_solutions=False,
     )
@@ -325,10 +320,10 @@ def test_best_solution_plot_artifacts_match_optimize_layout(tmp_path, monkeypatc
 
     artifacts = boundary._plot_best_solution_artifacts(
         run_context=ctx,
-        optimizer_ids=(FIPSE_TI, FIPSE_PA),
+        optimizer_ids=(FIPSPO_TI, FIPSPO_SA),
         best_attempts={
-            FIPSE_TI: attempt(0, 10.0),
-            FIPSE_PA: attempt(1, 9.0),
+            FIPSPO_TI: attempt(0, 10.0),
+            FIPSPO_SA: attempt(1, 9.0),
         },
         map_obj=SimpleNamespace(),
         save_plots=True,
@@ -337,8 +332,8 @@ def test_best_solution_plot_artifacts_match_optimize_layout(tmp_path, monkeypatc
     )
 
     assert [call["subfolder"] for call in calls] == [
-        f"relaxation_quality/{FIPSE_TI}",
-        f"relaxation_quality/{FIPSE_PA}",
+        f"relaxation_quality/{FIPSPO_TI}",
+        f"relaxation_quality/{FIPSPO_SA}",
         "all_sol_compared",
     ]
     assert calls[0]["show"] is False

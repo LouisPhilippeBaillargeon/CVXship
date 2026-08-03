@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import sys
 import warnings
 from pathlib import Path
-from typing import Iterator, TextIO
+from typing import Any, Iterator, TextIO
 
 
 VERBOSE = 15
@@ -38,6 +39,22 @@ _CAPTURED_STDOUT = None
 _CAPTURED_STDERR = None
 _LOGGING_EXCEPTHOOK_INSTALLED = False
 _PREVIOUS_EXCEPTHOOK = sys.excepthook
+_DEFAULT_SOLVE_TIME_LIMIT_SECONDS: float | None = None
+_SOLVE_TIME_LIMIT_OPTION_SCALES = {
+    "solve_time_limit_seconds": 1.0,
+    "solve_time_limit_minutes": 60.0,
+    "solve_time_limit_hours": 3600.0,
+    "solver_time_limit_seconds": 1.0,
+    "solver_time_limit_minutes": 60.0,
+    "solver_time_limit_hours": 3600.0,
+    "cvxpy_solve_time_limit_seconds": 1.0,
+    "cvxpy_solve_time_limit_minutes": 60.0,
+    "cvxpy_solve_time_limit_hours": 3600.0,
+}
+_MOSEK_TIME_LIMIT_PARAMS = (
+    "MSK_DPAR_OPTIMIZER_MAX_TIME",
+    "MSK_DPAR_MIO_MAX_TIME",
+)
 
 
 class _ConsoleFilter(logging.Filter):
@@ -112,15 +129,84 @@ class _ForwardingLogHandler(logging.Handler):
 
 def _level_from_print_text(message: str, default_level: int) -> int:
     normalized = message.lstrip().upper()
-    if normalized.startswith(("[ERROR]", "ERROR", "[EMS ERROR]", "[FR_O ERROR]", "[FIPSE-TI ERROR]")):
+    if normalized.startswith(("[ERROR]", "ERROR", "[EMS ERROR]", "[FIPSPO-TI ERROR]")):
         return logging.ERROR
-    if normalized.startswith(("[WARN]", "WARNING", "[EMS WARNING]", "[FR_O WARNING]", "[FIPSE-TI WARNING]")):
+    if normalized.startswith(("[WARN]", "WARNING", "[EMS WARNING]", "[FIPSPO-TI WARNING]")):
         return logging.WARNING
     return default_level
 
 
 def get_logger() -> logging.Logger:
     return _LOGGER
+
+
+def solve_time_limit_seconds_from_options(
+    options: dict[str, Any] | None,
+    *,
+    default: float | None = None,
+    source: str = "[run]",
+) -> float | None:
+    options = dict(options or {})
+    present = [key for key in _SOLVE_TIME_LIMIT_OPTION_SCALES if key in options]
+    if not present:
+        return default
+    if len(present) > 1:
+        names = ", ".join(present)
+        raise ValueError(f"{source} must define only one solve time-limit option; found: {names}.")
+
+    key = present[0]
+    raw_value = options[key]
+    if isinstance(raw_value, bool):
+        raise ValueError(f"{source}.{key} must be a positive number.")
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{source}.{key} must be a positive number.") from exc
+
+    seconds = value * _SOLVE_TIME_LIMIT_OPTION_SCALES[key]
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{source}.{key} must be a positive number.")
+    return seconds
+
+
+def set_solve_time_limit_seconds(seconds: float | None) -> None:
+    global _DEFAULT_SOLVE_TIME_LIMIT_SECONDS
+    if seconds is None:
+        _DEFAULT_SOLVE_TIME_LIMIT_SECONDS = None
+        return
+
+    if isinstance(seconds, bool):
+        raise ValueError("solve time limit must be a positive number of seconds.")
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("solve time limit must be a positive number of seconds.") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("solve time limit must be a positive number of seconds.")
+    _DEFAULT_SOLVE_TIME_LIMIT_SECONDS = value
+
+
+def get_solve_time_limit_seconds() -> float | None:
+    return _DEFAULT_SOLVE_TIME_LIMIT_SECONDS
+
+
+def _mosek_solver_requested(solver: Any) -> bool:
+    return solver is not None and str(solver).upper() == "MOSEK"
+
+
+def _solve_kwargs_with_default_time_limit(solve_kwargs: dict[str, Any]) -> dict[str, Any]:
+    solve_kwargs = dict(solve_kwargs)
+    if (
+        _DEFAULT_SOLVE_TIME_LIMIT_SECONDS is None
+        or not _mosek_solver_requested(solve_kwargs.get("solver"))
+    ):
+        return solve_kwargs
+
+    mosek_params = dict(solve_kwargs.get("mosek_params") or {})
+    for param in _MOSEK_TIME_LIMIT_PARAMS:
+        mosek_params.setdefault(param, _DEFAULT_SOLVE_TIME_LIMIT_SECONDS)
+    solve_kwargs["mosek_params"] = mosek_params
+    return solve_kwargs
 
 
 def configure_run_logging(
@@ -329,7 +415,7 @@ def validation_warning_amount_is_reportable(key: str, amount: float) -> bool:
 
 
 def solve_with_logging(problem, *, echo_verbose: bool, **solve_kwargs):
-    solve_kwargs = dict(solve_kwargs)
+    solve_kwargs = _solve_kwargs_with_default_time_limit(solve_kwargs)
     solve_kwargs["verbose"] = True
     with (
         capture_cvxpy_logs(echo_verbose=echo_verbose),

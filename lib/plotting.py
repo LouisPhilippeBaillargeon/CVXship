@@ -1,7 +1,10 @@
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional,List, Any
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+from matplotlib.font_manager import FontProperties, fontManager
 import numpy as np
 import pickle
 
@@ -12,13 +15,42 @@ from lib import logging_utils as log
 
 # ====================== PLOTTING UTILITIES ======================
 
-PLOT_TEXT_SIZE_CHOICES = ("default", "big")
-BIG_PLOT_FONT_SCALE = 2.0
+PLOT_TEXT_SIZE_CHOICES = ("small", "default", "big")
+SMALL_PLOT_FONT_SIZE = 7
+DEFAULT_PLOT_FONT_SIZE = 12
+BIG_PLOT_FONT_SIZE = 16
+SMALL_PLOT_FONT_SCALE = SMALL_PLOT_FONT_SIZE / DEFAULT_PLOT_FONT_SIZE
+BIG_PLOT_FONT_SCALE = BIG_PLOT_FONT_SIZE / DEFAULT_PLOT_FONT_SIZE
 MIN_PDF_PAD_INCHES = 0.05
+PLOT_LINEWIDTH = 2.0
+PLOT_MARKERSIZE = 5.5
+PLOT_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*", "h", "<", ">", "p")
+PLOT_MAX_MARKERS = 14
+MAP_OUTSIDE_LEGEND_ASPECT_RATIO = 1.5
+PREFERRED_LEGEND_MONOSPACE_FAMILIES = [
+    "Computer Modern Typewriter",
+    "CMU Typewriter Text",
+    "DejaVu Sans Mono",
+    "Courier New",
+]
+FALLBACK_LEGEND_MONOSPACE_FAMILY = "DejaVu Sans Mono"
+_LEGEND_MONOSPACE_FAMILIES = None
 MAP_X0_SYMBOL = r"$x^0$"
 MAP_X1_SYMBOL = r"$x^1$"
 MAP_X0_LABEL_KM = rf"{MAP_X0_SYMBOL} (km)"
 MAP_X1_LABEL_KM = rf"{MAP_X1_SYMBOL} (km)"
+JOPSPO_C_HELPER_POINT_COLOR = "tab:red"
+JOPSPO_C_HELPER_POINT_LABEL = "JoPSPo-C helper points"
+WEATHER_DISTURBANCE_LABEL = "Disturbance"
+WEATHER_DISTURBANCE_SHADE_COLOR = "tab:red"
+WEATHER_DISTURBANCE_SHADE_ALPHA = 0.14
+SPEED_MAG_LEGEND_KWARGS = {
+    "loc": "lower center",
+    "bbox_to_anchor": (0.75, 0.03),
+    "borderaxespad": 0.0,
+    "ncol": 1,
+    "columnspacing": 1.1,
+}
 
 
 def normalize_plot_text_size(text_size: str | bool = "default") -> str:
@@ -36,29 +68,67 @@ def normalize_plot_text_size(text_size: str | bool = "default") -> str:
 
 
 def plot_font_scale(text_size: str | bool = "default") -> float:
-    return BIG_PLOT_FONT_SCALE if normalize_plot_text_size(text_size) == "big" else 1.0
+    text_size = normalize_plot_text_size(text_size)
+    if text_size == "small":
+        return SMALL_PLOT_FONT_SCALE
+    if text_size == "big":
+        return BIG_PLOT_FONT_SCALE
+    return 1.0
+
+
+def _installed_font_family_names():
+    return {font.name for font in fontManager.ttflist}
+
+
+def _legend_monospace_families():
+    global _LEGEND_MONOSPACE_FAMILIES
+
+    if _LEGEND_MONOSPACE_FAMILIES is None:
+        installed_by_lower = {
+            name.lower(): name
+            for name in _installed_font_family_names()
+        }
+        candidates = [
+            *PREFERRED_LEGEND_MONOSPACE_FAMILIES,
+            FALLBACK_LEGEND_MONOSPACE_FAMILY,
+        ]
+        for family in candidates:
+            installed_family = installed_by_lower.get(family.lower())
+            if installed_family is not None:
+                _LEGEND_MONOSPACE_FAMILIES = [installed_family]
+                break
+        else:
+            _LEGEND_MONOSPACE_FAMILIES = [FALLBACK_LEGEND_MONOSPACE_FAMILY]
+
+    return list(_LEGEND_MONOSPACE_FAMILIES)
+
 
 def set_ieee_plot_style():
     """
     Minimal IEEE-like plot style:
     - Reasonable figure size for 1-column plots
     - Serif fonts, readable labels
-    - Thin lines, clear grid
+    - Clear lines and grid
     """
     plt.rcParams.update({
         "figure.figsize": (3.5, 2.6),
         "figure.dpi": 150,
         "font.family": "serif",
-        "font.size": 8,
-        "axes.labelsize": 8,
-        "axes.titlesize": 8,
-        "xtick.labelsize": 7,
-        "ytick.labelsize": 7,
-        "legend.fontsize": 7,
-        "lines.linewidth": 1.0,
+        "font.monospace": _legend_monospace_families(),
+        "font.size": DEFAULT_PLOT_FONT_SIZE,
+        "axes.labelsize": DEFAULT_PLOT_FONT_SIZE,
+        "axes.titlesize": DEFAULT_PLOT_FONT_SIZE,
+        "xtick.labelsize": DEFAULT_PLOT_FONT_SIZE,
+        "ytick.labelsize": DEFAULT_PLOT_FONT_SIZE,
+        "legend.fontsize": DEFAULT_PLOT_FONT_SIZE,
+        "lines.linewidth": PLOT_LINEWIDTH,
         "axes.grid": True,
         "grid.linestyle": ":",
         "grid.linewidth": 0.5,
+        "legend.frameon": True,
+        "legend.edgecolor": "black",
+        "legend.facecolor": "white",
+        "legend.framealpha": 1.0,
         "savefig.dpi": 300,
     })
 
@@ -110,6 +180,116 @@ def _pdf_output_path(directory, name: str) -> Path:
     return Path(directory) / name_path
 
 
+def _capitalize_axis_label(label: str) -> str:
+    if label is None:
+        return label
+
+    text = str(label)
+    stripped = text.lstrip()
+    if not stripped or stripped.startswith(("$", "\\")):
+        return text
+
+    offset = len(text) - len(stripped)
+    first = text[offset]
+    if not first.isalpha():
+        return text
+    return f"{text[:offset]}{first.upper()}{text[offset + 1:]}"
+
+
+def _legend_font_properties():
+    return FontProperties(
+        family=_legend_monospace_families(),
+        size=plt.rcParams.get("legend.fontsize", DEFAULT_PLOT_FONT_SIZE),
+    )
+
+
+def _style_legend(ax, *args, **kwargs):
+    if "handles" not in kwargs and not args:
+        handles, _ = ax.get_legend_handles_labels()
+        if not handles:
+            return None
+
+    kwargs.setdefault("loc", "best")
+    kwargs.setdefault("frameon", True)
+    kwargs.setdefault("prop", _legend_font_properties())
+    legend = ax.legend(*args, **kwargs)
+    if legend is None:
+        return None
+
+    frame = legend.get_frame()
+    frame.set_visible(True)
+    frame.set_edgecolor("black")
+    frame.set_linewidth(0.8)
+    frame.set_facecolor("white")
+    frame.set_alpha(1.0)
+    for text in legend.get_texts():
+        text.set_fontfamily(_legend_monospace_families())
+    return legend
+
+
+def _solution_time_series_legend_kwargs(filename: str) -> dict[str, Any]:
+    if filename == "cmp_speed_mag":
+        return dict(SPEED_MAG_LEGEND_KWARGS)
+    return {}
+
+
+def _map_extent_aspect_ratio(map_obj):
+    info = getattr(map_obj, "info", None)
+    try:
+        width = float(getattr(info, "span_km_east"))
+        height = float(getattr(info, "span_km_north"))
+    except (AttributeError, TypeError, ValueError):
+        return np.nan
+
+    if not np.isfinite(width) or not np.isfinite(height) or width <= 0.0:
+        return np.nan
+    return height / width
+
+
+def _map_legend_kwargs(ax, map_obj):
+    aspect_ratio = _map_extent_aspect_ratio(map_obj)
+    if not np.isfinite(aspect_ratio):
+        try:
+            xlim = ax.get_xlim()
+            ylim = ax.get_ylim()
+            width = abs(float(xlim[1]) - float(xlim[0]))
+            height = abs(float(ylim[1]) - float(ylim[0]))
+            aspect_ratio = height / width if width > 0.0 else np.nan
+        except (TypeError, ValueError, IndexError):
+            aspect_ratio = np.nan
+
+    if np.isfinite(aspect_ratio) and aspect_ratio >= MAP_OUTSIDE_LEGEND_ASPECT_RATIO:
+        return {
+            "loc": "upper left",
+            "bbox_to_anchor": (1.02, 1.0),
+            "borderaxespad": 0.0,
+        }
+
+    return {"loc": "best"}
+
+
+def _plot_markevery(x):
+    arr = np.asarray(x, dtype=float).reshape(-1)
+    finite_count = int(np.count_nonzero(np.isfinite(arr)))
+    if finite_count <= 0:
+        return None
+    return max(1, finite_count // PLOT_MAX_MARKERS)
+
+
+def _plot_marker_kwargs(index: int, x=None):
+    kwargs = {
+        "marker": PLOT_MARKERS[int(index) % len(PLOT_MARKERS)],
+        "markersize": PLOT_MARKERSIZE,
+        "markerfacecolor": "white",
+        "markeredgewidth": 0.9,
+    }
+    if x is not None:
+        markevery = _plot_markevery(x)
+        if markevery is not None:
+            kwargs["markevery"] = markevery
+    return kwargs
+
+
 def _ieee_axes(ax):
     ax.grid(True, which="both", linestyle="--", linewidth=0.6, alpha=0.6)
     ax.tick_params(direction="in", top=True, right=True)
@@ -134,8 +314,8 @@ def _tight_x_axis(ax):
 
 
 def _finalize_axis(ax, xlabel: str, ylabel: str, title: Optional[str] = None):
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
+    ax.set_xlabel(_capitalize_axis_label(xlabel))
+    ax.set_ylabel(_capitalize_axis_label(ylabel))
     ax.set_title("")
     _ieee_axes(ax)
     ax.figure.tight_layout()
@@ -201,8 +381,8 @@ def plot_iteration_objective(
             iterations,
             evaluated_costs,
             "-o",
-            linewidth=1.2,
-            markersize=4,
+            linewidth=PLOT_LINEWIDTH,
+            markersize=PLOT_MARKERSIZE,
             label="evaluated objective",
         )
         if best_iteration is not None:
@@ -217,7 +397,7 @@ def plot_iteration_objective(
                     zorder=3,
                     label="best feasible",
                 )
-        ax.legend()
+        _style_legend(ax)
     else:
         ax.text(
             0.5,
@@ -262,6 +442,244 @@ _OVERLAP_CURVE_RTOL = 1e-9
 _OVERLAP_CURVE_ATOL = 1e-9
 _OVERLAP_DOT_LENGTH_PT = 1.2
 _OVERLAP_DOT_SPACING_PT = 2.8
+
+
+def _parse_plot_datetime(value):
+    if value is None:
+        return None
+
+    try:
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        elif isinstance(value, np.datetime64):
+            if np.isnat(value):
+                return None
+            value = value.astype("datetime64[us]").astype(datetime)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            if raw.endswith("Z"):
+                raw = f"{raw[:-1]}+00:00"
+            value = datetime.fromisoformat(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    return value if isinstance(value, datetime) else None
+
+
+def _plot_time_origin_datetime(sol):
+    for attr in ("time_origin_datetime", "plot_time_origin_datetime"):
+        origin = _parse_plot_datetime(getattr(sol, attr, None))
+        if origin is not None:
+            return origin
+    return None
+
+
+def _solutions_have_clock_time(solutions):
+    return bool(solutions) and all(
+        _plot_time_origin_datetime(sol) is not None for sol in solutions
+    )
+
+
+def _plot_time_axis_values(sol, elapsed_h, use_clock_time: bool):
+    x = np.asarray(elapsed_h, dtype=float)
+    if not use_clock_time:
+        return x
+
+    origin = _plot_time_origin_datetime(sol)
+    if origin is None:
+        return x
+
+    out = np.full(x.shape, np.nan, dtype=float)
+    finite = np.isfinite(x)
+    if np.any(finite):
+        out[finite] = mdates.date2num(
+            [origin + timedelta(hours=float(offset)) for offset in x[finite]]
+        )
+    return out
+
+
+def _plot_datetime_as_naive_utc(value):
+    dt = _parse_plot_datetime(value)
+    if dt is None:
+        return None
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _solution_weather_override(sol):
+    for attr in (
+        "weather_override",
+        "plot_weather_override",
+        "synthetic_weather_override",
+    ):
+        override = getattr(sol, attr, None)
+        if isinstance(override, dict) and bool(override.get("enabled", True)):
+            return override
+    return None
+
+
+def _weather_override_window_datetimes(override):
+    start = _parse_plot_datetime(
+        override.get("start")
+        or override.get("from")
+        or override.get("start_datetime")
+        or override.get("target_start")
+    )
+    end = _parse_plot_datetime(
+        override.get("end")
+        or override.get("until")
+        or override.get("to")
+        or override.get("end_datetime")
+        or override.get("target_end")
+    )
+    if start is None or end is None:
+        return None
+
+    try:
+        if not float(mdates.date2num(end)) > float(mdates.date2num(start)):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return start, end
+
+
+def _weather_override_plot_window(sol, use_clock_time: bool):
+    override = _solution_weather_override(sol)
+    if override is None:
+        return None
+
+    window = _weather_override_window_datetimes(override)
+    if window is None:
+        return None
+    start, end = window
+
+    if use_clock_time:
+        try:
+            return float(mdates.date2num(start)), float(mdates.date2num(end))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    origin = _plot_datetime_as_naive_utc(_plot_time_origin_datetime(sol))
+    start = _plot_datetime_as_naive_utc(start)
+    end = _plot_datetime_as_naive_utc(end)
+    if origin is None or start is None or end is None:
+        return None
+
+    return (
+        (start - origin).total_seconds() / 3600.0,
+        (end - origin).total_seconds() / 3600.0,
+    )
+
+
+def _weather_override_plot_windows(solutions, use_clock_time: bool):
+    windows = []
+    seen = set()
+    for sol in solutions:
+        window = _weather_override_plot_window(sol, use_clock_time)
+        if window is None:
+            continue
+        x0, x1 = window
+        if not (np.isfinite(x0) and np.isfinite(x1)) or x1 <= x0:
+            continue
+        key = (round(float(x0), 9), round(float(x1), 9))
+        if key in seen:
+            continue
+        seen.add(key)
+        windows.append((float(x0), float(x1)))
+    return windows
+
+
+def _finite_x_bounds_from_curves(curves):
+    bounds = []
+    for curve in curves:
+        if curve is None:
+            continue
+        try:
+            x = np.asarray(curve[0], dtype=float).reshape(-1)
+        except (TypeError, ValueError, IndexError):
+            continue
+        finite = x[np.isfinite(x)]
+        if finite.size:
+            bounds.append((float(np.min(finite)), float(np.max(finite))))
+
+    if not bounds:
+        return None
+
+    x0 = min(item[0] for item in bounds)
+    x1 = max(item[1] for item in bounds)
+    if not (np.isfinite(x0) and np.isfinite(x1)) or x1 <= x0:
+        return None
+    return x0, x1
+
+
+def _clip_plot_window(window, x_bounds):
+    if x_bounds is None:
+        return None
+
+    x0, x1 = window
+    xmin, xmax = sorted((float(x_bounds[0]), float(x_bounds[1])))
+    if not (np.isfinite(xmin) and np.isfinite(xmax)) or xmax <= xmin:
+        return None
+
+    x0 = max(float(x0), xmin)
+    x1 = min(float(x1), xmax)
+    if x1 <= x0 + _PLOT_TIME_EPS:
+        return None
+    return x0, x1
+
+
+def _shade_weather_override_windows(ax, solutions, use_clock_time: bool, curves):
+    x_bounds = _finite_x_bounds_from_curves(curves)
+    if x_bounds is None:
+        return []
+
+    patches = []
+    label_pending = True
+    for window in _weather_override_plot_windows(solutions, use_clock_time):
+        clipped = _clip_plot_window(window, x_bounds)
+        if clipped is None:
+            continue
+        x0, x1 = clipped
+        patches.append(
+            ax.axvspan(
+                x0,
+                x1,
+                color=WEATHER_DISTURBANCE_SHADE_COLOR,
+                alpha=WEATHER_DISTURBANCE_SHADE_ALPHA,
+                linewidth=0.0,
+                label=WEATHER_DISTURBANCE_LABEL if label_pending else "_nolegend_",
+                zorder=0.1,
+            )
+        )
+        label_pending = False
+
+    return patches
+
+
+def _format_solution_time_axis(ax, use_clock_time: bool) -> str:
+    if not use_clock_time:
+        return "elapsed time [h]"
+
+    _tight_x_axis(ax)
+    ax.xaxis_date()
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=7))
+
+    label = "time of day"
+    formatter = "%H:%M"
+    xlim = ax.get_xlim()
+    if np.all(np.isfinite(xlim)):
+        xmin, xmax = sorted(xlim)
+        start = mdates.num2date(xmin).replace(tzinfo=None)
+        end = mdates.num2date(xmax).replace(tzinfo=None)
+        if start.date() != end.date():
+            label = "date / time of day"
+            formatter = "%b %d\n%H:%M"
+
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(formatter))
+    return label
 
 
 def _plot_timestep_dt(sol, T):
@@ -328,6 +746,100 @@ def _plot_series_xy(sol, value):
     return np.arange(len(y), dtype=float), y
 
 
+def _plot_segment_boundaries_and_mask(sol, T, H):
+    segment_dt = _plot_segment_dt(sol, T, H)
+    timestep_starts = _plot_timestep_boundaries(sol, T)[:-1]
+    segment_offsets = np.cumsum(segment_dt, axis=1) - segment_dt
+    starts = timestep_starts[:, None] + segment_offsets
+    ends = starts + segment_dt
+    mask = segment_dt > _PLOT_TIME_EPS
+
+    if not np.any(mask):
+        mask = np.ones_like(segment_dt, dtype=bool)
+
+    return starts.reshape(-1), ends.reshape(-1), mask.reshape(-1)
+
+
+def _step_xy_from_intervals(starts, ends, values):
+    starts = np.asarray(starts, dtype=float).reshape(-1)
+    ends = np.asarray(ends, dtype=float).reshape(-1)
+    values = np.asarray(values, dtype=float).reshape(-1)
+
+    if values.size == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+
+    return (
+        np.concatenate([starts, [ends[-1]]]),
+        np.concatenate([values, [values[-1]]]),
+    )
+
+
+def _plot_interval_series_xy(sol, value):
+    arr = np.asarray(value, dtype=float)
+
+    if arr.ndim == 1:
+        boundaries = _plot_timestep_boundaries(sol, arr.shape[0])
+        return _step_xy_from_intervals(boundaries[:-1], boundaries[1:], arr)
+
+    if arr.ndim == 2:
+        T, H = arr.shape
+        starts, ends, mask = _plot_segment_boundaries_and_mask(sol, T, H)
+        values = arr.reshape(-1)[mask]
+        return _step_xy_from_intervals(starts[mask], ends[mask], values)
+
+    y = arr.reshape(-1)
+    x = np.arange(len(y), dtype=float)
+    return x, y
+
+
+def _plot_generator_interval_xy(sol, value):
+    arr = np.asarray(value, dtype=float)
+
+    if arr.ndim == 2:  # [nb_gen, T]
+        nb_gen, T = arr.shape
+        boundaries = _plot_timestep_boundaries(sol, T)
+        if T == 0:
+            return boundaries, np.empty((nb_gen, 0), dtype=float)
+        y = np.concatenate([arr, arr[:, -1:]], axis=1)
+        return boundaries, y
+
+    if arr.ndim == 3:  # [nb_gen, T, H]
+        nb_gen, T, H = arr.shape
+        starts, ends, mask = _plot_segment_boundaries_and_mask(sol, T, H)
+        values = arr.reshape(nb_gen, -1)[:, mask]
+        if values.shape[1] == 0:
+            return np.array([], dtype=float), values
+        x = np.concatenate([starts[mask], [ends[mask][-1]]])
+        y = np.concatenate([values, values[:, -1:]], axis=1)
+        return x, y
+
+    raise ValueError(f"Generator array must be [nb_gen,T] or [nb_gen,T,H], got {arr.shape}")
+
+
+def _plot_line_curve(ax, x, y, label, curve_index, overlap_position=(1, 0), **kwargs):
+    line_kwargs = {
+        "linewidth": PLOT_LINEWIDTH,
+        "alpha": 0.95,
+        "label": label,
+    }
+    line_kwargs.update(_overlap_line_kwargs(*overlap_position))
+    line_kwargs.update(_plot_marker_kwargs(curve_index, x))
+    line_kwargs.update(kwargs)
+    return ax.plot(x, y, **line_kwargs)
+
+
+def _plot_step_curve(ax, x, y, label, curve_index, overlap_position=(1, 0), **kwargs):
+    line_kwargs = {
+        "linewidth": PLOT_LINEWIDTH,
+        "alpha": 0.95,
+        "label": label,
+    }
+    line_kwargs.update(_overlap_line_kwargs(*overlap_position))
+    line_kwargs.update(_plot_marker_kwargs(curve_index, x))
+    line_kwargs.update(kwargs)
+    return ax.step(x, y, where="post", **line_kwargs)
+
+
 def _same_plot_curve(curve_a, curve_b) -> bool:
     xa, ya = curve_a
     xb, yb = curve_b
@@ -385,8 +897,7 @@ def _overlap_line_kwargs(group_size: int = 1, group_index: int = 0):
     group_index = int(group_index) % group_size
 
     if group_size == 1:
-        gap = _OVERLAP_DOT_SPACING_PT
-        offset = 0.0
+        return {"linestyle": "-"}
     else:
         cycle = group_size * _OVERLAP_DOT_SPACING_PT
         gap = cycle - _OVERLAP_DOT_LENGTH_PT
@@ -430,6 +941,43 @@ def _solution_map_trajectory_xy(sol, pos):
         return None
 
     return pos[:, 0], pos[:, 1]
+
+
+def _valid_xy_points(points):
+    arr = np.asarray(points, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        return None
+
+    finite = np.all(np.isfinite(arr), axis=1)
+    arr = arr[finite]
+    if arr.shape[0] == 0:
+        return None
+
+    return arr
+
+
+def _scatter_xy_points(ax, points, **kwargs):
+    arr = _valid_xy_points(points)
+    if arr is None:
+        return False
+
+    ax.scatter(arr[:, 0], arr[:, 1], **kwargs)
+    return True
+
+
+def _is_jopspo_c_solution(sol, label) -> bool:
+    values = [label, getattr(sol, "first_stage_optimizer", None)]
+
+    for value in values:
+        if value is None:
+            continue
+        key = "".join(ch for ch in str(value).lower() if ch.isalnum())
+        if "jopspoc" in key or "jopspo_c" in key:
+            return True
+        if "jointpath" in key and "continuousspeed" in key:
+            return True
+
+    return False
 
 
 def _plot_generator_xy(sol, value):
@@ -561,6 +1109,7 @@ def _plot_solution_map_overlay(
     draw_sets=True,
     show_positions=False,
     show_crossing_points=False,
+    show_optimizer_points=False,
     font_scale: float = 1.0,
 ):
     positions = [_get_solution_positions(sol, T + 1) for sol in solutions]
@@ -587,12 +1136,15 @@ def _plot_solution_map_overlay(
         set_polys = _draw_colored_sets(ax, map_obj.set_ineq)
         all_xy.extend(set_polys)
 
-    for sol, pos, label, overlap_position in zip(solutions, positions, labels, overlap_positions):
+    jopspo_c_helper_label_added = False
+
+    for curve_index, (sol, pos, label, overlap_position) in enumerate(
+        zip(solutions, positions, labels, overlap_positions)
+    ):
         if pos is None or pos.shape[0] == 0:
             continue
 
         pos = np.asarray(pos, dtype=float)
-        line_kwargs = _overlap_line_kwargs(*overlap_position)
 
         fixed_path_xy = getattr(sol, "fixed_path_waypoints", None)
         crossing_point = getattr(sol, "crossing_point", None)
@@ -614,26 +1166,38 @@ def _plot_solution_map_overlay(
                 all_xy.append(fixed_path_xy)
 
                 # Main displayed trajectory
-                ax.plot(
+                _plot_line_curve(
+                    ax,
                     fixed_path_xy[:, 0],
                     fixed_path_xy[:, 1],
-                    linewidth=1.2,
+                    label,
+                    curve_index,
+                    overlap_position,
                     color=color,
-                    alpha=0.9,
-                    label=label,
                     zorder=10,
-                    **line_kwargs,
                 )
 
                 # Optional timestep positions
                 if show_positions:
-                    ax.scatter(
-                        pos[:, 0],
-                        pos[:, 1],
+                    _scatter_xy_points(
+                        ax,
+                        pos,
                         s=24,
                         marker="o",
                         color=color,
                         zorder=12,
+                    )
+
+                if show_optimizer_points:
+                    _scatter_xy_points(
+                        ax,
+                        fixed_path_xy,
+                        s=28,
+                        marker="D",
+                        facecolors="none",
+                        edgecolors=color,
+                        linewidths=0.9,
+                        zorder=13,
                     )
 
         # ============================================================
@@ -670,22 +1234,22 @@ def _plot_solution_map_overlay(
                 all_xy.append(broken_xy[np.isfinite(broken_xy[:, 0])])
 
                 # Main displayed trajectory
-                ax.plot(
+                _plot_line_curve(
+                    ax,
                     broken_x,
                     broken_y,
-                    linewidth=1.2,
+                    label,
+                    curve_index,
+                    overlap_position,
                     color=color,
-                    alpha=0.9,
-                    label=label,
                     zorder=10,
-                    **line_kwargs,
                 )
 
                 # Optional timestep positions
                 if show_positions:
-                    ax.scatter(
-                        pos[:, 0],
-                        pos[:, 1],
+                    _scatter_xy_points(
+                        ax,
+                        pos,
                         s=22,
                         marker="o",
                         color=color,
@@ -694,14 +1258,35 @@ def _plot_solution_map_overlay(
 
                 # Optional transition/crossing points
                 if show_crossing_points:
-                    ax.scatter(
-                        Q[:, 0],
-                        Q[:, 1],
-                        s=28,
-                        marker="x",
-                        color=color,
-                        zorder=13,
-                    )
+                    if _is_jopspo_c_solution(sol, label):
+                        point_label = (
+                            JOPSPO_C_HELPER_POINT_LABEL
+                            if not jopspo_c_helper_label_added
+                            else None
+                        )
+                        did_scatter = _scatter_xy_points(
+                            ax,
+                            Q,
+                            s=42,
+                            marker="X",
+                            color=JOPSPO_C_HELPER_POINT_COLOR,
+                            edgecolors="white",
+                            linewidths=0.5,
+                            label=point_label,
+                            zorder=14,
+                        )
+                        jopspo_c_helper_label_added = (
+                            jopspo_c_helper_label_added or did_scatter
+                        )
+                    else:
+                        _scatter_xy_points(
+                            ax,
+                            Q,
+                            s=28,
+                            marker="x",
+                            color=color,
+                            zorder=13,
+                        )
 
         # ============================================================
         # FALLBACK
@@ -710,21 +1295,21 @@ def _plot_solution_map_overlay(
 
             all_xy.append(pos)
 
-            ax.plot(
+            _plot_line_curve(
+                ax,
                 pos[:, 0],
                 pos[:, 1],
-                linewidth=1.2,
+                label,
+                curve_index,
+                overlap_position,
                 color=color,
-                alpha=0.9,
-                label=label,
                 zorder=10,
-                **line_kwargs,
             )
 
             if show_positions:
-                ax.scatter(
-                    pos[:, 0],
-                    pos[:, 1],
+                _scatter_xy_points(
+                    ax,
+                    pos,
                     s=24,
                     marker="o",
                     color=color,
@@ -773,7 +1358,7 @@ def _plot_solution_map_overlay(
 
     ax.set_aspect("equal", adjustable="box")
 
-    ax.legend(loc="best", frameon=False)
+    _style_legend(ax, **_map_legend_kwargs(ax, map_obj))
 
     _finalize_axis(
         ax,
@@ -1021,38 +1606,34 @@ def plot_solutions(
         return
 
     T = max(int(sol.T_future) for sol in solutions)
+    use_clock_time = _solutions_have_clock_time(solutions)
 
     def _plot_attr(attr, title, ylabel, filename):
         fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=150)
 
         curves = []
-        for sol, label in zip(solutions, labels):
+        for curve_index, (sol, label) in enumerate(zip(solutions, labels)):
             if not hasattr(sol, attr) or getattr(sol, attr) is None:
                 continue
 
-            x, y = _plot_series_xy(sol, getattr(sol, attr))
+            x, y = _plot_interval_series_xy(sol, getattr(sol, attr))
             if len(y) == 0:
                 continue
-            curves.append((x, y, label))
+            x = _plot_time_axis_values(sol, x, use_clock_time)
+            curves.append((x, y, label, curve_index))
 
         overlap_positions = _overlap_group_positions(
-            [(x, y) for x, y, _ in curves]
+            [(x, y) for x, y, _, _ in curves]
         )
 
-        for (x, y, label), overlap_position in zip(curves, overlap_positions):
-            ax.plot(
-                x,
-                y,
-                linewidth=1.2,
-                alpha=0.9,
-                label=label,
-                **_overlap_line_kwargs(*overlap_position),
-            )
+        for (x, y, label, curve_index), overlap_position in zip(curves, overlap_positions):
+            _plot_step_curve(ax, x, y, label, curve_index, overlap_position)
 
-        ax.legend(frameon=False)
+        _shade_weather_override_windows(ax, solutions, use_clock_time, curves)
+        _style_legend(ax, **_solution_time_series_legend_kwargs(filename))
         _finalize_axis(
             ax,
-            xlabel="elapsed time [h]",
+            xlabel=_format_solution_time_axis(ax, use_clock_time),
             ylabel=ylabel,
             title=title,
         )
@@ -1072,6 +1653,21 @@ def plot_solutions(
             name="cmp_ship_pos_xy_map",
             draw_feasibility=True,
             draw_sets=True,
+            font_scale=font_scale,
+        )
+        _plot_solution_map_overlay(
+            solutions=solutions,
+            labels=labels,
+            map_obj=map,
+            T=T,
+            show=show,
+            directory=directory,
+            name="cmp_ship_pos_xy_map_points",
+            draw_feasibility=True,
+            draw_sets=True,
+            show_positions=True,
+            show_crossing_points=True,
+            show_optimizer_points=True,
             font_scale=font_scale,
         )
 
@@ -1104,26 +1700,21 @@ def plot_solutions(
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=150)
 
     curves = []
-    for sol, label in zip(solutions, labels):
+    for curve_index, (sol, label) in enumerate(zip(solutions, labels)):
         x, y = _plot_soc_xy(sol, sol.SOC)
-        curves.append((x, y, label))
+        x = _plot_time_axis_values(sol, x, use_clock_time)
+        curves.append((x, y, label, curve_index))
 
-    overlap_positions = _overlap_group_positions([(x, y) for x, y, _ in curves])
+    overlap_positions = _overlap_group_positions([(x, y) for x, y, _, _ in curves])
 
-    for (x, y, label), overlap_position in zip(curves, overlap_positions):
-        ax.plot(
-            x,
-            y,
-            linewidth=1.2,
-            alpha=0.9,
-            label=label,
-            **_overlap_line_kwargs(*overlap_position),
-        )
+    for (x, y, label, curve_index), overlap_position in zip(curves, overlap_positions):
+        _plot_line_curve(ax, x, y, label, curve_index, overlap_position)
 
-    ax.legend(frameon=False)
+    _shade_weather_override_windows(ax, solutions, use_clock_time, curves)
+    _style_legend(ax)
     _finalize_axis(
         ax,
-        xlabel="elapsed time [h]",
+        xlabel=_format_solution_time_axis(ax, use_clock_time),
         ylabel="SOC [MWh]",
         title="Battery state of charge",
     )
@@ -1135,29 +1726,24 @@ def plot_solutions(
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=150)
 
     curves = []
-    for sol, label in zip(solutions, labels):
-        x, gen_power = _plot_generator_xy(sol, sol.generation_power)
+    for curve_index, (sol, label) in enumerate(zip(solutions, labels)):
+        x, gen_power = _plot_generator_interval_xy(sol, sol.generation_power)
         y = np.sum(gen_power, axis=0)
         if len(y) == 0:
             continue
-        curves.append((x, y, label))
+        x = _plot_time_axis_values(sol, x, use_clock_time)
+        curves.append((x, y, label, curve_index))
 
-    overlap_positions = _overlap_group_positions([(x, y) for x, y, _ in curves])
+    overlap_positions = _overlap_group_positions([(x, y) for x, y, _, _ in curves])
 
-    for (x, y, label), overlap_position in zip(curves, overlap_positions):
-        ax.plot(
-            x,
-            y,
-            linewidth=1.2,
-            alpha=0.9,
-            label=label,
-            **_overlap_line_kwargs(*overlap_position),
-        )
+    for (x, y, label, curve_index), overlap_position in zip(curves, overlap_positions):
+        _plot_step_curve(ax, x, y, label, curve_index, overlap_position)
 
-    ax.legend(frameon=False)
+    _shade_weather_override_windows(ax, solutions, use_clock_time, curves)
+    _style_legend(ax)
     _finalize_axis(
         ax,
-        xlabel="elapsed time [h]",
+        xlabel=_format_solution_time_axis(ax, use_clock_time),
         ylabel="total generation power [MW]",
         title="Total generation power",
     )
@@ -1169,29 +1755,24 @@ def plot_solutions(
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=150)
 
     curves = []
-    for sol, label in zip(solutions, labels):
-        x, gen_costs = _plot_generator_xy(sol, sol.gen_costs)
+    for curve_index, (sol, label) in enumerate(zip(solutions, labels)):
+        x, gen_costs = _plot_generator_interval_xy(sol, sol.gen_costs)
         y = np.sum(gen_costs, axis=0)
         if len(y) == 0:
             continue
-        curves.append((x, y, label))
+        x = _plot_time_axis_values(sol, x, use_clock_time)
+        curves.append((x, y, label, curve_index))
 
-    overlap_positions = _overlap_group_positions([(x, y) for x, y, _ in curves])
+    overlap_positions = _overlap_group_positions([(x, y) for x, y, _, _ in curves])
 
-    for (x, y, label), overlap_position in zip(curves, overlap_positions):
-        ax.plot(
-            x,
-            y,
-            linewidth=1.2,
-            alpha=0.9,
-            label=label,
-            **_overlap_line_kwargs(*overlap_position),
-        )
+    for (x, y, label, curve_index), overlap_position in zip(curves, overlap_positions):
+        _plot_step_curve(ax, x, y, label, curve_index, overlap_position)
 
-    ax.legend(frameon=False)
+    _shade_weather_override_windows(ax, solutions, use_clock_time, curves)
+    _style_legend(ax)
     _finalize_axis(
         ax,
-        xlabel="elapsed time [h]",
+        xlabel=_format_solution_time_axis(ax, use_clock_time),
         ylabel="total generator cost [$ / h]",
         title="Total generator cost",
     )
@@ -1203,29 +1784,23 @@ def plot_solutions(
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=150)
 
     curves = []
-    for sol, label in zip(solutions, labels):
+    for curve_index, (sol, label) in enumerate(zip(solutions, labels)):
         set_selection = np.asarray(sol.set_selection, dtype=float)
         set_idx = np.argmax(set_selection, axis=1)
         x, y = _plot_set_index_xy(sol, set_idx)
-        curves.append((x, y, label))
+        x = _plot_time_axis_values(sol, x, use_clock_time)
+        curves.append((x, y, label, curve_index))
 
-    overlap_positions = _overlap_group_positions([(x, y) for x, y, _ in curves])
+    overlap_positions = _overlap_group_positions([(x, y) for x, y, _, _ in curves])
 
-    for (x, y, label), overlap_position in zip(curves, overlap_positions):
-        ax.step(
-            x,
-            y,
-            where="post",
-            linewidth=1.2,
-            alpha=0.9,
-            label=label,
-            **_overlap_line_kwargs(*overlap_position),
-        )
+    for (x, y, label, curve_index), overlap_position in zip(curves, overlap_positions):
+        _plot_step_curve(ax, x, y, label, curve_index, overlap_position)
 
-    ax.legend(frameon=False)
+    _shade_weather_override_windows(ax, solutions, use_clock_time, curves)
+    _style_legend(ax)
     _finalize_axis(
         ax,
-        xlabel="elapsed time [h]",
+        xlabel=_format_solution_time_axis(ax, use_clock_time),
         ylabel="set index",
         title="Selected set",
     )
@@ -1240,6 +1815,8 @@ def plot_solutions(
     ax.bar(np.arange(len(costs)), costs)
     ax.set_xticks(np.arange(len(costs)))
     ax.set_xticklabels(labels, rotation=20, ha="right")
+    for tick in ax.get_xticklabels():
+        tick.set_fontfamily(_legend_monospace_families())
 
     _finalize_axis(
         ax,
@@ -1403,7 +1980,14 @@ def plot_sets_and_points(
             c = verts.mean(axis=0)
             ax.text(c[0], c[1], str(z), fontsize=9 if font_scale > 1.0 else plt.rcParams["font.size"])
 
-    ax.plot(x, y, "-o", linewidth=1.5, markersize=4, label="trajectory")
+    ax.plot(
+        x,
+        y,
+        "-o",
+        linewidth=PLOT_LINEWIDTH,
+        markersize=PLOT_MARKERSIZE,
+        label="trajectory",
+    )
     ax.scatter(x[0], y[0], s=80, marker="s", label="start")
     ax.scatter(x[-1], y[-1], s=80, marker="*", label="end")
 
@@ -1435,7 +2019,7 @@ def plot_sets_and_points(
     ax.grid(True, which="both", linestyle="--", linewidth=0.6, alpha=0.6)
     ax.set_xlabel(MAP_X0_SYMBOL)
     ax.set_ylabel(MAP_X1_SYMBOL)
-    ax.legend()
+    _style_legend(ax)
 
     directory = output_root if output_root is not None else PLOTS
     _save_and_maybe_show(fig, name, show, directory=directory, font_scale=font_scale)

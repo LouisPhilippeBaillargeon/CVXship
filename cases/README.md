@@ -34,13 +34,20 @@ departure_date = "2025-03-01"
 weather_variant = "mar01"
 ```
 
-FiPSE-TI re-freezes trajectory-indexed weather iteratively. Configure the total
-number of FiPSE-TI solves in `case.toml`; the first solve is the original
+FiPSPo-TI re-freezes trajectory-indexed weather iteratively. Configure the total
+number of FiPSPo-TI solves in `case.toml`; the first solve is the original
 constant-speed-reference solve:
 
 ```toml
 [run]
-fipse_ti_iterations = 5  # default; total solves, not extra refinement solves
+fipspo_ti_iterations = 5  # default; total solves, not extra refinement solves
+```
+
+Limit each MOSEK-backed CVXPY solve from `case.toml`:
+
+```toml
+[run]
+solve_time_limit_hours = 12
 ```
 
 Weather variants stay in `weather.toml`:
@@ -68,11 +75,11 @@ Run or resume scenario batches with:
 ```powershell
 python optimize.py --case cases/halifax-grande-entree
 python optimize.py --resume-batch results/batches/<batch_id>
-python optimize.py --case cases/halifax-grande-entree --optimizer jopse_d --variant jan01
+python optimize.py --case cases/halifax-grande-entree --optimizer jopspo_d --variant jan01
 ```
 
 `optimize.py` generates one shortest path for the case and uses it as the fixed
-route for the downstream speed-energy modules. The generated route is saved
+route for the downstream speed-power modules. The generated route is saved
 before any optimizer is called.
 
 The SPaCS-derived model fit range can be expanded or tightened per case in

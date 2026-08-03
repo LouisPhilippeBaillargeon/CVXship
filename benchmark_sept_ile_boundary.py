@@ -35,18 +35,16 @@ from lib.models import (
 )
 from lib.optimizer_names import (
     ALL_OPTIMIZERS,
-    FIPSE_PA,
-    FIPSE_ST,
-    FIPSE_TI,
-    FIPSE_TI_SMOOTH,
+    FIPSPO_SA,
+    FIPSPO_ST,
+    FIPSPO_TI,
     normalize_optimizer_id,
     optimizer_display_label,
 )
 from lib.optimizers import (
-    FixedPathPathAveragedSpeedEnergyOptimizer,
-    FixedPathSmoothInterpolatedSpeedEnergyOptimizer,
-    FixedPathSpaceTimeSpeedEnergyOptimizer,
-    FixedPathTrajectoryIndexedSpeedEnergyOptimizer,
+    FixedPathSpatiallyAveragedSpeedPowerOptimizer,
+    FixedPathSpaceTimeSpeedPowerOptimizer,
+    FixedPathTrajectoryIndexedSpeedPowerOptimizer,
     ShortestPathConstantSpeedController,
 )
 from lib.paths import CASES
@@ -63,7 +61,7 @@ from optimize import (
     _best_feasible_iteration_record,
     _cost_or_nan,
     _failed_optimizer_summary,
-    _fipse_ti_iteration_count,
+    _fipspo_ti_iteration_count,
     _fit_range_factor_options,
     _option,
     _print_result_table,
@@ -71,11 +69,11 @@ from optimize import (
 )
 
 
-FIXED_PATH_OPTIMIZERS = (FIPSE_TI, FIPSE_TI_SMOOTH, FIPSE_PA, FIPSE_ST)
+FIXED_PATH_OPTIMIZERS = (FIPSPO_TI, FIPSPO_SA, FIPSPO_ST)
 
 
-class TimedFixedPathTrajectoryIndexedSpeedEnergyOptimizer(
-    FixedPathTrajectoryIndexedSpeedEnergyOptimizer
+class TimedFixedPathTrajectoryIndexedSpeedPowerOptimizer(
+    FixedPathTrajectoryIndexedSpeedPowerOptimizer
 ):
     optimizer_weather_fit_time_s = 0.0
 
@@ -91,8 +89,8 @@ class TimedFixedPathTrajectoryIndexedSpeedEnergyOptimizer(
             )
 
 
-class TimedFixedPathPathAveragedSpeedEnergyOptimizer(
-    FixedPathPathAveragedSpeedEnergyOptimizer
+class TimedFixedPathSpatiallyAveragedSpeedPowerOptimizer(
+    FixedPathSpatiallyAveragedSpeedPowerOptimizer
 ):
     optimizer_weather_fit_time_s = 0.0
 
@@ -108,25 +106,8 @@ class TimedFixedPathPathAveragedSpeedEnergyOptimizer(
             )
 
 
-class TimedFixedPathSmoothInterpolatedSpeedEnergyOptimizer(
-    FixedPathSmoothInterpolatedSpeedEnergyOptimizer
-):
-    optimizer_weather_fit_time_s = 0.0
-
-    def _precompute_timesampled_weather_models(self, *args, **kwargs):
-        start = time.perf_counter()
-        try:
-            return super()._precompute_timesampled_weather_models(*args, **kwargs)
-        finally:
-            elapsed = time.perf_counter() - start
-            self.optimizer_weather_fit_time_s = (
-                float(getattr(self, "optimizer_weather_fit_time_s", 0.0) or 0.0)
-                + elapsed
-            )
-
-
-class TimedFixedPathSpaceTimeSpeedEnergyOptimizer(
-    FixedPathSpaceTimeSpeedEnergyOptimizer
+class TimedFixedPathSpaceTimeSpeedPowerOptimizer(
+    FixedPathSpaceTimeSpeedPowerOptimizer
 ):
     optimizer_weather_fit_time_s = 0.0
 
@@ -139,10 +120,9 @@ class TimedFixedPathSpaceTimeSpeedEnergyOptimizer(
 
 
 OPTIMIZER_CLASSES = {
-    FIPSE_TI: TimedFixedPathTrajectoryIndexedSpeedEnergyOptimizer,
-    FIPSE_TI_SMOOTH: TimedFixedPathSmoothInterpolatedSpeedEnergyOptimizer,
-    FIPSE_PA: TimedFixedPathPathAveragedSpeedEnergyOptimizer,
-    FIPSE_ST: TimedFixedPathSpaceTimeSpeedEnergyOptimizer,
+    FIPSPO_TI: TimedFixedPathTrajectoryIndexedSpeedPowerOptimizer,
+    FIPSPO_SA: TimedFixedPathSpatiallyAveragedSpeedPowerOptimizer,
+    FIPSPO_ST: TimedFixedPathSpaceTimeSpeedPowerOptimizer,
 }
 
 
@@ -410,11 +390,11 @@ def _finite_float_or_none(value) -> float | None:
     return number if np.isfinite(number) else None
 
 
-def _run_fipse_ti_iterations(
+def _run_fipspo_ti_iterations(
     runner,
     label: str,
     *,
-    fipse_ti_iterations: int,
+    fipspo_ti_iterations: int,
     solver_verbose: bool,
     nc_sources,
 ):
@@ -422,8 +402,8 @@ def _run_fipse_ti_iterations(
     total_solve_time_s = 0.0
     iteration_records = []
 
-    for iteration in range(1, int(fipse_ti_iterations) + 1):
-        iteration_label = f"{label} iteration {iteration}/{fipse_ti_iterations}"
+    for iteration in range(1, int(fipspo_ti_iterations) + 1):
+        iteration_label = f"{label} iteration {iteration}/{fipspo_ti_iterations}"
         log.progress("[BOUNDARY] Starting %s", iteration_label)
         ok = runner.optimize(
             unit_commitment=False,
@@ -499,9 +479,9 @@ def _run_fipse_ti_iterations(
     eval_sol = best_record["evaluated_solution"]
     eval_sol.solve_time = total_solve_time_s
     eval_sol.first_stage_optimizer = label
-    eval_sol.fipse_ti_iterations = int(fipse_ti_iterations)
-    eval_sol.fipse_ti_completed_iterations = len(iteration_records)
-    eval_sol.fipse_ti_best_iteration = best_record["iteration"]
+    eval_sol.fipspo_ti_iterations = int(fipspo_ti_iterations)
+    eval_sol.fipspo_ti_completed_iterations = len(iteration_records)
+    eval_sol.fipspo_ti_best_iteration = best_record["iteration"]
     return True, eval_sol, iteration_records
 
 
@@ -525,7 +505,7 @@ def _run_optimizer_attempt(
     fit_range: FitRange,
     solver_verbose: bool,
     unit_commitment: bool,
-    fipse_ti_iterations: int,
+    fipspo_ti_iterations: int,
 ):
     label = optimizer_display_label(optimizer_id)
     optimizer_cls = OPTIMIZER_CLASSES[optimizer_id]
@@ -551,11 +531,11 @@ def _run_optimizer_attempt(
         label,
     )
     optimize_start = time.perf_counter()
-    if optimizer_id in {FIPSE_TI, FIPSE_TI_SMOOTH}:
-        _ok, eval_sol, iteration_records = _run_fipse_ti_iterations(
+    if optimizer_id == FIPSPO_TI:
+        _ok, eval_sol, iteration_records = _run_fipspo_ti_iterations(
             runner,
             label,
-            fipse_ti_iterations=fipse_ti_iterations,
+            fipspo_ti_iterations=fipspo_ti_iterations,
             solver_verbose=solver_verbose,
             nc_sources=nc_sources,
         )
@@ -568,7 +548,7 @@ def _run_optimizer_attempt(
             if has_evaluated_iteration
             else "failed"
         )
-    elif optimizer_id == FIPSE_ST:
+    elif optimizer_id == FIPSPO_ST:
         ok = runner.optimize(
             unit_commitment=unit_commitment,
             restrict_to_base=False,
@@ -872,6 +852,8 @@ def _run_single_scenario(args, scenario):
     solver_verbose = bool(
         _option(args.solver_verbose, run_toml_options, "solver_verbose", False)
     )
+    solve_time_limit_seconds = log.solve_time_limit_seconds_from_options(run_toml_options)
+    log.set_solve_time_limit_seconds(solve_time_limit_seconds)
     unit_commitment = bool(
         _option(None, run_toml_options, "unit_commitment", False)
     )
@@ -888,7 +870,7 @@ def _run_single_scenario(args, scenario):
     )
     cache_scope = str(_option(args.cache_scope, cache_toml_options, "scope", "case"))
     fit_range_factors = _fit_range_factor_options(fit_range_toml_options)
-    fipse_ti_iterations = _fipse_ti_iteration_count(run_toml_options)
+    fipspo_ti_iterations = _fipspo_ti_iteration_count(run_toml_options)
     optimizer_ids = _parse_optimizer_ids(args.optimizers)
     restricted_sets = _parse_set_ids(args.restricted_sets)
     weather_variant = _active_weather_variant(scenario, args.variant)
@@ -903,8 +885,9 @@ def _run_single_scenario(args, scenario):
         "restricted_sets": list(restricted_sets),
         "optimizers": list(optimizer_ids),
         "solver_verbose": solver_verbose,
+        "solve_time_limit_seconds": solve_time_limit_seconds,
         "unit_commitment": unit_commitment,
-        "fipse_ti_iterations": fipse_ti_iterations,
+        "fipspo_ti_iterations": fipspo_ti_iterations,
         "save_plots": save_plots,
         "show_plots": show_plots,
         "plot_text_size": plot_text_size,
@@ -935,6 +918,8 @@ def _run_single_scenario(args, scenario):
         log.progress("[BOUNDARY] case=%s", run_context.case_name)
         log.progress("[BOUNDARY] results=%s", run_context.run_dir)
         log.progress("[BOUNDARY] route entry points=%d", int(args.entry_points))
+        if solve_time_limit_seconds is not None:
+            log.progress("[BOUNDARY] CVXPY solve time limit=%.0f seconds", solve_time_limit_seconds)
 
         log.progress("[BOUNDARY] Loading case inputs")
         map_obj, itinerary, states, ship, weather = load_config(
@@ -1080,7 +1065,7 @@ def _run_single_scenario(args, scenario):
                         fit_range=fit_range,
                         solver_verbose=solver_verbose,
                         unit_commitment=unit_commitment,
-                        fipse_ti_iterations=fipse_ti_iterations,
+                        fipspo_ti_iterations=fipspo_ti_iterations,
                     )
                     attempt_rows.append(attempt["row"])
                     attempts_by_optimizer[optimizer_id].append(attempt["row"])
