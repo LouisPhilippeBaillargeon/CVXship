@@ -4,9 +4,12 @@ from types import SimpleNamespace
 import pytest
 
 from lib import logging_utils as log
+from lib.experiment import load_case_fit_range_options
 from lib.load_params import load_itinerary
 from lib.optimizer_names import (
     FIPSPO_SA,
+    FIPSPO_SEQ_SA,
+    FIPSPO_SEQ_ST,
     FIPSPO_ST,
     FIPSPO_TI,
     JOPSPO_C,
@@ -19,6 +22,7 @@ from optimize import (
     _expected_optimizer_keys,
     _fipspo_ti_iteration_count,
     _fit_range_factor_options,
+    _fit_range_options,
     _format_result_table,
     _parse_args,
     _print_result_table,
@@ -151,13 +155,26 @@ def test_optimize_rejects_removed_optimizer_names(optimizer_name):
         _parse_args(["--case", "cases/sept-iles-gaspe", "--o", optimizer_name])
 
 
-def test_default_expected_optimizers_include_spatial_average_benchmark():
+def test_default_expected_optimizers_include_sequential_benchmarks():
     args = _parse_args(["--case", "cases/sept-iles-gaspe"])
 
     keys = _expected_optimizer_keys(args, {})
 
-    assert FIPSPO_SA in keys
-    assert keys.index(FIPSPO_TI) < keys.index(FIPSPO_SA) < keys.index(FIPSPO_ST)
+    start = keys.index(FIPSPO_TI)
+    assert keys[start : start + 5] == [FIPSPO_TI, FIPSPO_SA, FIPSPO_SEQ_SA, FIPSPO_ST, FIPSPO_SEQ_ST]
+
+
+@pytest.mark.parametrize("label, optimizer_id", [
+    ("FiPSPo-Seq-SA", FIPSPO_SEQ_SA),
+    ("FiPSPo-Seq-ST", FIPSPO_SEQ_ST),
+])
+def test_sequential_optimizer_can_be_selected_for_a_2d_case(label, optimizer_id):
+    args = _parse_args(["--case", "cases/test", "--optimizer", label])
+
+    assert args.optimizer == optimizer_id
+    assert _expected_optimizer_keys(args, {"dimensions": "2D"}) == [
+        "spacs", "greedy", FIPSPO_TI, optimizer_id
+    ]
 
 
 def test_optimize_normalizes_optimizer_alias():
@@ -215,6 +232,28 @@ def test_fit_range_factors_keep_defaults_for_missing_case_options():
 def test_fit_range_factors_reject_unknown_case_options():
     with pytest.raises(ValueError, match="Unknown \\[fit_range\\] option"):
         _fit_range_factor_options({"speed_factor": 1.0})
+
+
+def test_full_operating_range_ignores_factors_in_case_toml(tmp_path):
+    (tmp_path / "case.toml").write_text(
+        '[fit_range]\n'
+        'fit_all_operating_range = true\n'
+        'lower_speed_factor = "unused"\n'
+        'lower_speed_scaler = 0.7\n'
+        'upper_prop_factor = 0\n',
+        encoding="utf-8",
+    )
+
+    assert _fit_range_options(load_case_fit_range_options(tmp_path)) == (True, {})
+
+
+def test_disabling_full_operating_range_uses_configured_factors():
+    use_full_range, factors = _fit_range_options(
+        {"fit_all_operating_range": False, "lower_speed_factor": 0.75}
+    )
+
+    assert use_full_range is False
+    assert factors == _fit_range_factor_options({"lower_speed_factor": 0.75})
 
 
 def test_fit_error_report_columns_include_fit_range_and_fitted_values():

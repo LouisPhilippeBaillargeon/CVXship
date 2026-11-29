@@ -1,9 +1,12 @@
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from lib.models import FitRange
+from lib.load_params import load_ship
+from lib.models import FitRange, PropulsionModel
 
 
 def _ship(max_speed=10.0, min_pow=0.0, max_pow=20.0, nb_propellers=1):
@@ -15,6 +18,26 @@ def _ship(max_speed=10.0, min_pow=0.0, max_pow=20.0, nb_propellers=1):
             nb_propellers=nb_propellers,
         ),
     )
+
+
+@pytest.mark.parametrize("max_pow, expected_resistance", [(2.67, 0.953545), (10.0, 1.872454)])
+def test_full_fit_range_respects_shaft_power_and_rotation_limits(max_pow, expected_resistance):
+    case_dir = Path(__file__).resolve().parents[1] / "cases" / "sept-ile-grosse-ile"
+    ship = load_ship(case_dir)
+    ship = replace(ship, propulsion=replace(ship.propulsion, min_pow=0.1, max_pow=max_pow))
+
+    fit_range = FitRange.full_operating_range(ship)
+
+    assert fit_range.fit_all_operating_range is True
+    assert fit_range.min_speed == 1.0
+    assert fit_range.max_speed == ship.info.max_speed
+    assert fit_range.min_resistance == 0.0
+    assert fit_range.max_resistance == pytest.approx(expected_resistance, abs=1e-6)
+    assert fit_range.min_prop_power == pytest.approx(0.2)
+    assert fit_range.max_prop_power == pytest.approx(max_pow * 2)
+
+    propulsion = PropulsionModel(ship, grid_granularity=40, pitch_granularity=1, fit_range=fit_range)
+    assert propulsion.max_thrust == pytest.approx(expected_resistance / 2, abs=1e-6)
 
 
 def test_fit_range_uses_non_port_positive_sailing_minima():

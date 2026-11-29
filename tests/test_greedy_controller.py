@@ -211,6 +211,23 @@ def test_controller_charges_at_port_before_sailing():
     assert sol.SOC[1] == 3.0
 
 
+def test_controller_prefers_cheaper_generation_at_port_when_enabled():
+    controller = _basic_controller(
+        interval_sail_fraction=[0.0, 1.0], auxiliary_power=[0.5, 2.0], soc_i=0.0,
+    )
+    controller.prefer_cheaper_generators = True
+    controller.ship.generators[0].fuel_linear = 6.0
+
+    with patch("lib.greedy.interpolated_weather_at", return_value=_weather(1.0)):
+        controller.compute()
+
+    sol = controller.sol
+    assert sol.is_valid
+    assert sol.battery_charge[0, 0] == 3.0
+    assert sol.shore_power[0, 0] == 0.0
+    np.testing.assert_allclose(sol.generation_power[:, 0, 0], [1.0, 1.5])
+
+
 def test_terminal_soc_shortfall_is_reported():
     controller = _basic_controller(
         interval_sail_fraction=[1.0],

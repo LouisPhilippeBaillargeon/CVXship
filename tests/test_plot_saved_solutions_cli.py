@@ -64,6 +64,35 @@ def test_format_indexed_result_table_includes_numbered_rows():
     assert "energy_status" not in table
 
 
+@pytest.mark.parametrize(
+    ("legacy_label", "current_label"),
+    [
+        ("FiPSe-ST", "FiPSPo-ST"),
+        ("FiPSe-PA", "FiPSPo-SA"),
+        ("JoPSe-D", "JoPSPo-D"),
+        ("JoPSe-C", "JoPSPo-C"),
+    ],
+)
+def test_format_indexed_result_table_renames_legacy_optimizer_labels(
+    legacy_label,
+    current_label,
+):
+    lines = _format_indexed_result_table(
+        [
+            {
+                "label": legacy_label,
+                "estimated_cost": "1.0",
+                "solve_time": "2.0",
+                "is_valid": "True",
+            },
+        ]
+    )
+
+    table = "\n".join(lines)
+    assert current_label in table
+    assert legacy_label not in table
+
+
 def test_load_selected_solutions_resolves_windows_style_summary_paths(tmp_path):
     solutions_dir = tmp_path / "solutions"
     solutions_dir.mkdir()

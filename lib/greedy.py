@@ -7,7 +7,10 @@ from typing import Optional
 import numpy as np
 
 from lib import logging_utils as log
-from lib.evaluation import build_evaluation_segment_records
+from lib.evaluation import (
+    build_evaluation_segment_records,
+    dispatch_shore_and_cheaper_generation,
+)
 from lib.optimizers import (
     Solution,
     ShortestPathSolution,
@@ -115,6 +118,8 @@ def greedy_power_dispatch_interval(
     eta_ch,
     eta_dis,
     battery_leak,
+    shore_unit_cost=0.0,
+    generator_cost_coeffs=None,
     eps=1e-9,
 ):
     """
@@ -125,7 +130,8 @@ def greedy_power_dispatch_interval(
 
     Port priority:
         charge battery as much as possible, then meet aux + charge demand with
-        minimum generators -> solar -> shore -> generators above min.
+        minimum generators -> solar -> cheaper generator headroom (if enabled)
+        -> shore -> remaining generator headroom.
     """
     if eta_ch <= 0.0 or eta_dis <= 0.0:
         raise ValueError("Battery charge/discharge efficiencies must be positive.")
@@ -223,8 +229,15 @@ def greedy_power_dispatch_interval(
             solar_power = min(P_pv_available, missing)
             missing -= solar_power
 
-            shore_power = min(P_sh_max, missing)
-            missing -= shore_power
+            P_g, shore_power, missing = dispatch_shore_and_cheaper_generation(
+                P_g,
+                P_g_max,
+                missing,
+                P_sh_max,
+                shore_unit_cost=shore_unit_cost,
+                generator_cost_coeffs=generator_cost_coeffs,
+                eps=eps,
+            )
 
             if missing > eps:
                 P_g, missing = _increase_generators_evenly(
@@ -290,6 +303,7 @@ class GreedyEnergyDispatchController:
 
     path_sol: ShortestPathSolution
     course_angles: Optional[np.ndarray] = None
+    prefer_cheaper_generators: bool = False
 
     sol: Optional[Solution] = field(default=None, init=False)
     wind_model: Optional[object] = field(default=None, init=False)
@@ -420,6 +434,10 @@ class GreedyEnergyDispatchController:
         a0 = a0_matrix[:, 0]
         b0 = b0_matrix[:, 0]
         c0 = c0_matrix[:, 0]
+        fuel_price = float(self.itinerary.fuel_price)
+        generator_cost_coeffs = (
+            (a0 * fuel_price, b0 * fuel_price) if self.prefer_cheaper_generators else None
+        )
         gen_min_power = np.array([g.min_power for g in self.ship.generators], dtype=float)
         gen_max_power = np.array([g.max_power for g in self.ship.generators], dtype=float)
 
@@ -552,6 +570,8 @@ class GreedyEnergyDispatchController:
                     eta_ch=battery_charge_eff,
                     eta_dis=battery_discharge_eff,
                     battery_leak=battery_leak,
+                    shore_unit_cost=shore_unit_cost,
+                    generator_cost_coeffs=generator_cost_coeffs,
                     eps=eps,
                 )
 
@@ -569,7 +589,7 @@ class GreedyEnergyDispatchController:
                 battery_discharge[t, h] = dispatch["battery_discharge"]
                 soc_running = dispatch["soc_next"]
 
-                gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_all[:, t, h]) * float(self.itinerary.fuel_price)
+                gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_all[:, t, h]) * fuel_price
                 gen_costs[:, t, h] = gc
                 total_cost_all[t, h] = dt_h * (float(np.sum(gc)) + shore_power_cost[t, h])
 

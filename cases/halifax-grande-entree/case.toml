@@ -8,12 +8,14 @@ new_weather = true
 solver_verbose = false
 solve_time_limit_hours = 12
 unit_commitment = false
+prefer_cheaper_generators = true
 ordered_sets = true
 
 [cache]
 scope = "case"
 
 [fit_range]
+fit_all_operating_range = true
 lower_speed_factor = 0.90
 upper_speed_factor = 1.15
 lower_res_factor = 0.7

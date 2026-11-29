@@ -40,6 +40,18 @@ def test_build_map_accepts_weather_overlay_flag():
 
     assert args.weather_overlay
     assert not args.force_weather_overlay
+    assert args.text_size == "default"
+
+
+def test_build_map_accepts_big_flag():
+    args = _parse_args(["--case", "cases/sept-iles-gaspe", "--BIG"])
+
+    assert args.text_size == "big"
+
+
+def test_build_map_rejects_lowercase_big_flag():
+    with pytest.raises(SystemExit):
+        _parse_args(["--case", "cases/sept-iles-gaspe", "--big"])
 
 
 def test_build_map_force_weather_overlay_implies_overlay():

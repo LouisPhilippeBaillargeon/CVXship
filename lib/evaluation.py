@@ -14,6 +14,7 @@ from lib.optimizers import (
     _generator_dispatch_data,
     _generator_transition_cost_from_schedule,
 )
+from lib.optimizer_names import canonicalize_optimizer_label
 from lib.weather_interpolation import (
     interpolated_weather_at,
     query_time_for_segment,
@@ -117,6 +118,40 @@ def redistribute_generator_adjustment(
     return P, max(0.0, remaining)
 
 
+def dispatch_shore_and_cheaper_generation(
+    P_g,
+    P_g_max,
+    missing,
+    shore_headroom,
+    *,
+    shore_unit_cost=0.0,
+    generator_cost_coeffs=None,
+    eps=1e-9,
+):
+    """Use generation below the shore tariff, then take available shore power."""
+    if generator_cost_coeffs is not None and shore_headroom > eps and missing > eps:
+        P_g = P_g.copy()
+        quadratic_cost, linear_cost = generator_cost_coeffs
+        marginal_cost_slope = 2.0 * quadratic_cost
+        marginal_cost = marginal_cost_slope * P_g + linear_cost
+
+        for g in np.argsort(marginal_cost, kind="stable"):
+            if missing <= eps or marginal_cost[g] >= shore_unit_cost:
+                break
+            increase = min(missing, max(0.0, P_g_max[g] - P_g[g]))
+            if marginal_cost_slope[g] > 0.0:
+                # Stop at the output where the next increment costs as much as shore power.
+                increase = min(
+                    increase,
+                    (shore_unit_cost - marginal_cost[g]) / marginal_cost_slope[g],
+                )
+            P_g[g] += increase
+            missing -= increase
+
+    shore_delta = min(missing, shore_headroom)
+    return P_g, shore_delta, missing - shore_delta
+
+
 def apply_rule_based_power_balance_interval(
     *,
     P_prop,
@@ -140,6 +175,8 @@ def apply_rule_based_power_balance_interval(
     eta_ch,
     eta_dis,
     battery_leak,
+    shore_unit_cost=0.0,
+    generator_cost_coeffs=None,
     eps=1e-9,
 ):
     """
@@ -332,12 +369,16 @@ def apply_rule_based_power_balance_interval(
             )
 
     elif residual < -eps:
-        missing = -residual
-
-        shore_headroom = max(0.0, P_sh_max - P_sh)
-        delta = min(missing, shore_headroom)
+        P_g, delta, missing = dispatch_shore_and_cheaper_generation(
+            P_g,
+            P_g_max_eff,
+            -residual,
+            P_sh_max - P_sh,
+            shore_unit_cost=shore_unit_cost,
+            generator_cost_coeffs=generator_cost_coeffs,
+            eps=eps,
+        )
         P_sh += delta
-        missing -= delta
 
         if missing > eps:
             P_g, missing = redistribute_generator_adjustment(
@@ -863,6 +904,8 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
     eps=1e-9,
     verbose=False,
     nc_sources=None,
+    *,
+    prefer_cheaper_generators=False,
 ):
     """
     Evaluate a solution with raw NetCDF weather interpolated at each segment midpoint.
@@ -1324,6 +1367,10 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
     a0 = a0_matrix[:, 0]
     b0 = b0_matrix[:, 0]
     c0 = c0_matrix[:, 0]
+    fuel_price = float(itinerary.fuel_price)
+    generator_cost_coeffs = (
+        (a0 * fuel_price, b0 * fuel_price) if prefer_cheaper_generators else None
+    )
     gen_min_power = np.array([g.min_power for g in ship.generators], dtype=float)
     gen_max_power = np.array([g.max_power for g in ship.generators], dtype=float)
     battery_capacity = float(ship.battery.capacity)
@@ -1356,10 +1403,11 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
 
     def _record_transition_timing_model_warnings():
         source = _source_optimizer_name()
+        source_label = canonicalize_optimizer_label(source)
         warning_key = "transition_timing_model_mismatch"
         threshold = TRANSITION_TIMING_WARNING_THRESHOLD
 
-        if source in {"FixedPathSpaceTimeSpeedPowerOptimizer", "FiPSPo-ST"}:
+        if source_label in {"FiPSPo-ST", "FiPSPo-Seq-ST"}:
             path_distance = getattr(sol, "path_distance", None)
             waypoints = getattr(sol, "fixed_path_waypoints", None)
             if path_distance is None or waypoints is None:
@@ -1377,7 +1425,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
                         route_validation_warnings,
                         warning_key,
                         (
-                            "FiPSPo-ST transition model uses a 50/50 adjacent-segment "
+                            f"{source_label} transition model uses a 50/50 adjacent-segment "
                             f"blend, but evaluated timestep {t} crosses the waypoint "
                             f"at fraction {frac:.3f} of the timestep distance."
                         ),
@@ -1550,6 +1598,8 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
                 eta_ch=battery_charge_eff,
                 eta_dis=battery_discharge_eff,
                 battery_leak=battery_leak,
+                shore_unit_cost=shore_unit_cost,
+                generator_cost_coeffs=generator_cost_coeffs,
                 eps=eps,
             )
 
@@ -1570,7 +1620,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
 
             generation_power[:, t, h] = gp
             gen_on_all[:, t, h] = gen_on_actual
-            gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_actual) * float(itinerary.fuel_price)
+            gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_actual) * fuel_price
             gen_costs[:, t, h] = gc
             total_cost_all[t, h] = dt_h * (float(np.sum(gc)) + shore_power_cost[t, h])
 
@@ -1632,7 +1682,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
     def _refresh_segment_cost(tt, hh):
         gp = generation_power[:, tt, hh]
         gen_on_actual = gen_on_all[:, tt, hh]
-        gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_actual) * float(itinerary.fuel_price)
+        gc = (a0 * gp**2 + b0 * gp + c0 * gen_on_actual) * fuel_price
         gen_costs[:, tt, hh] = gc
         _, shore_unit_cost = _shore_command_limit(tt)
         shore_power_cost[tt, hh] = shore_power[tt, hh] * shore_unit_cost
@@ -1657,40 +1707,33 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
         return shore_headroom + _generator_increase_headroom(tt, hh)
 
     def _increase_supply_for_terminal_soc(tt, hh, requested_delta):
-        requested_delta = max(0.0, float(requested_delta))
-        if requested_delta <= eps:
-            return 0.0, 0.0, 0.0
-
-        shore_limit, _ = _shore_command_limit(tt)
-        shore_delta = min(
+        shore_limit, shore_unit_cost = _shore_command_limit(tt)
+        gen_allowed = gen_on_all[:, tt, hh] > 0.5
+        P_g_max_eff = np.where(gen_allowed, gen_max_power, 0.0)
+        adjusted_generation, shore_delta, missing = dispatch_shore_and_cheaper_generation(
+            generation_power[:, tt, hh],
+            P_g_max_eff,
             requested_delta,
             max(0.0, shore_limit - float(shore_power[tt, hh])),
+            shore_unit_cost=shore_unit_cost,
+            generator_cost_coeffs=generator_cost_coeffs,
+            eps=eps,
         )
-        remaining = requested_delta - shore_delta
-        gen_delta = 0.0
 
-        if remaining > eps and nb_gen > 0:
-            gen_allowed = gen_on_all[:, tt, hh] > 0.5
-            P_g_min_eff = np.where(gen_allowed, gen_min_power, 0.0)
-            P_g_max_eff = np.where(gen_allowed, gen_max_power, 0.0)
+        if missing > eps:
             adjusted_generation, missing = redistribute_generator_adjustment(
-                generation_power[:, tt, hh],
-                remaining,
+                adjusted_generation,
+                missing,
                 "increase",
-                P_g_min_eff,
+                gen_min_power,
                 P_g_max_eff,
                 gen_allowed,
                 gen_max_power,
                 eps=eps,
             )
-            gen_delta = remaining - missing
-            generation_power[:, tt, hh] = adjusted_generation
-
-        actual_delta = shore_delta + gen_delta
-        if actual_delta > eps:
-            shore_power[tt, hh] += shore_delta
-            _refresh_segment_cost(tt, hh)
-        return actual_delta, shore_delta, gen_delta
+        generation_power[:, tt, hh] = adjusted_generation
+        shore_power[tt, hh] += shore_delta
+        return requested_delta - missing
 
     record_index_by_segment = {
         record: index
@@ -1769,7 +1812,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
                 discharge_delta_limit,
             )
             if discharge_delta > eps:
-                supply_delta, shore_delta, gen_delta = _increase_supply_for_terminal_soc(
+                supply_delta = _increase_supply_for_terminal_soc(
                     rec_t,
                     rec_h,
                     discharge_delta,
@@ -1804,7 +1847,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
             if delta_charge <= eps:
                 continue
 
-            supply_delta, shore_delta, gen_delta = _increase_supply_for_terminal_soc(
+            supply_delta = _increase_supply_for_terminal_soc(
                 rec_t,
                 rec_h,
                 delta_charge,
@@ -1976,6 +2019,9 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
         fit_range_warnings=getattr(sol, "fit_range_warnings", {}) or {},
         optimizer_estimated_cost=optimizer_estimated_cost,
         evaluation_delta_cost=evaluation_delta_cost,
+        optimizer_propulsion_energy_mwh=(
+            getattr(sol, "propulsion_energy_mwh", None) if optimizer_estimated_cost is not None else None
+        ),
     )
 
     def _log_propulsion_infeasible_error(source_label, rec):

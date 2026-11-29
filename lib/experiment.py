@@ -538,6 +538,10 @@ def summarize_solution(key: str, label: str, sol: Any) -> dict[str, Any]:
         "evaluation_delta_cost": _float_or_none(
             getattr(sol, "evaluation_delta_cost", None)
         ),
+        "propulsion_energy_mwh": _float_or_none(getattr(sol, "propulsion_energy_mwh", None)),
+        "optimizer_propulsion_energy_mwh": _float_or_none(
+            getattr(sol, "optimizer_propulsion_energy_mwh", None)
+        ),
         "solve_time": _float_or_none(getattr(sol, "solve_time", None)),
         "zone_membership_binary_count": _int_or_none(
             getattr(sol, "zone_membership_binary_count", None)
@@ -714,6 +718,8 @@ def _write_summary_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "estimated_cost",
         "optimizer_estimated_cost",
         "evaluation_delta_cost",
+        "propulsion_energy_mwh",
+        "optimizer_propulsion_energy_mwh",
         "solve_time",
         "trajectory_generation_time_s",
         "zone_membership_binary_count",

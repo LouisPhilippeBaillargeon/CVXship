@@ -67,6 +67,14 @@ def _parse_args(argv: list[str] | None = None):
         action="store_true",
         help="Rebuild weather_overlay.npz even if its cache metadata is current.",
     )
+    parser.add_argument(
+        "--BIG",
+        dest="text_size",
+        action="store_const",
+        const="big",
+        default="default",
+        help="Use larger map text for slide PDFs and hide port text annotations.",
+    )
     args = parser.parse_args(_normalize_argv(sys.argv[1:] if argv is None else argv))
     if args.case is not None and args.case_path is not None:
         parser.error("provide the case directory either positionally or with --case, not both")
@@ -133,6 +141,7 @@ def main():
             import_existing=not args.no_import_existing,
             weather_overlay=weather_overlay,
             itinerary=itinerary,
+            text_size=args.text_size,
         )
     finally:
         log.shutdown_run_logging()

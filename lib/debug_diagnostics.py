@@ -8,6 +8,8 @@ import numpy as np
 from lib.models import WindModel1D
 from lib.optimizer_names import (
     FIPSPO_SA,
+    FIPSPO_SEQ_SA,
+    FIPSPO_SEQ_ST,
     FIPSPO_ST,
     FIPSPO_TI,
     JOPSPO_C,
@@ -447,9 +449,9 @@ def record_optimizer_debug(optimizer_name: str, runner, ctx: Dict[str, Any]) -> 
         _record_jopspo_d(report, runner, ctx, eval_by_t)
     elif mode == JOPSPO_C:
         _record_jopspo_c(report, runner, ctx, eval_by_t)
-    elif mode == FIPSPO_ST:
+    elif mode in {FIPSPO_ST, FIPSPO_SEQ_ST}:
         _record_fipspo_st(report, runner, ctx, eval_by_t)
-    elif mode in {FIPSPO_TI, FIPSPO_SA}:
+    elif mode in {FIPSPO_TI, FIPSPO_SA, FIPSPO_SEQ_SA}:
         _record_fipspo_ti(report, runner, ctx, eval_by_t)
     else:
         report.note(f"unknown diagnostics mode {raw_mode}")

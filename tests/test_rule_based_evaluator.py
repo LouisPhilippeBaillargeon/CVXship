@@ -200,6 +200,39 @@ class RuleBasedPowerBalanceTests(unittest.TestCase):
         self.assertEqual(result["shore_power"], 5.0)
         np.testing.assert_allclose(result["generation_power"], [4.0])
 
+    def test_cost_aware_deficit_uses_only_cheaper_online_headroom_before_shore(self):
+        result = _balance(
+            P_prop=8.0,
+            P_g_cmd=np.array([2.0, 1.0, 1.0, 0.0]),
+            P_g_min=np.array([1.0, 1.0, 1.0, 1.0]),
+            P_g_max=np.full(4, 10.0),
+            rated_capacity=np.full(4, 10.0),
+            gen_on=np.array([1.0, 1.0, 1.0, 0.0]),
+            P_sh_max=6.0,
+            shore_unit_cost=5.0,
+            generator_cost_coeffs=(
+                np.array([0.5, 0.0, 0.0, 0.0]),
+                np.array([1.0, 5.0, 6.0, 0.0]),
+            ),
+        )
+
+        self.assertBalanced(result)
+        np.testing.assert_allclose(result["generation_power"], [4.0, 1.0, 1.0, 0.0])
+        self.assertAlmostEqual(result["shore_power"], 2.0)
+
+    def test_cost_aware_deficit_falls_back_to_expensive_generation_when_shore_is_limited(self):
+        result = _balance(
+            P_prop=9.0,
+            P_g_cmd=np.array([4.0]),
+            P_sh_max=2.0,
+            shore_unit_cost=5.0,
+            generator_cost_coeffs=(np.array([0.0]), np.array([6.0])),
+        )
+
+        self.assertBalanced(result)
+        self.assertAlmostEqual(result["shore_power"], 2.0)
+        np.testing.assert_allclose(result["generation_power"], [7.0])
+
     def test_sea_deficit_increases_generators_when_shore_unavailable(self):
         result = _balance(P_prop=6.0, P_g_cmd=np.array([4.0]), P_sh_max=0.0)
 
@@ -655,6 +688,16 @@ class SpeedLimitEvaluatorTests(unittest.TestCase):
         self.assertTrue(evaluated.is_valid)
         self.assertNotIn("speed_limit_violation", evaluated.validation_errors)
 
+    def test_space_time_sequential_reports_transition_timing_mismatch(self):
+        runner = self._runner_for_fixed_path([0.0, 5.0])
+        runner.sol.first_stage_optimizer = "FixedPathSequentialSpaceTimeSpeedPowerOptimizer"
+
+        evaluated = self._evaluate(runner)
+
+        warning = evaluated.route_validation_warnings["transition_timing_model_mismatch"]
+        self.assertIn("FiPSPo-Seq-ST", warning["message"])
+        self.assertAlmostEqual(warning["max_amount"], 0.5)
+
     def test_terminal_soc_restored_during_sailing_with_online_generator(self):
         runner = self._runner_for_fixed_path([0.0, 5.0], soc_f=6.0)
 
@@ -668,6 +711,30 @@ class SpeedLimitEvaluatorTests(unittest.TestCase):
             "terminal_soc_restored_by_extra_battery_charge",
             evaluated.ems_validation_warnings,
         )
+
+    def test_cost_aware_evaluation_prices_deficit_and_terminal_soc_repair(self):
+        runner = self._runner_for_fixed_path(
+            [0.0, 0.0], is_sail=False, auxiliary_power=1.0,
+        )
+        runner.itinerary.fuel_price = 2.0
+        runner.itinerary.transits[0].power_cost = 5.0
+        runner.ship.generators[0].fuel_quadratic = 0.5
+
+        balanced = self._evaluate(runner, prefer_cheaper_generators=True)
+
+        self.assertTrue(balanced.is_valid)
+        self.assertAlmostEqual(np.sum(balanced.generation_power), 1.0)
+        self.assertAlmostEqual(np.sum(balanced.shore_power), 0.0)
+
+        runner.itinerary.soc_f = 7.0
+        evaluated = self._evaluate(runner, prefer_cheaper_generators=True)
+
+        self.assertTrue(evaluated.is_valid)
+        self.assertAlmostEqual(evaluated.SOC[-1], 7.0)
+        self.assertAlmostEqual(np.sum(evaluated.generation_power), 1.5)
+        self.assertAlmostEqual(np.sum(evaluated.shore_power), 1.5)
+        self.assertAlmostEqual(np.sum(evaluated.gen_costs), 5.25)
+        self.assertAlmostEqual(np.sum(evaluated.shore_power_cost), 7.5)
 
     def test_terminal_soc_repair_reduces_discharge_before_increasing_charge(self):
         runner = self._runner_for_fixed_path(

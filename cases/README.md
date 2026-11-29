@@ -43,12 +43,41 @@ constant-speed-reference solve:
 fipspo_ti_iterations = 5  # default; total solves, not extra refinement solves
 ```
 
+FiPSPo-Seq-SA and FiPSPo-Seq-ST use the same fixed route and weather model as
+FiPSPo-SA and FiPSPo-ST, respectively. Each minimizes propulsion energy before
+fixing the speed profile and optimizing dispatch. FiPSPo-Seq-ST also fixes the
+speed solve's segment assignments for the solar availability calculation. Both
+sequential benchmarks run in the default `1D` and `both` suites.
+
+```powershell
+python optimize.py --case cases/halifax-grande-entree --optimizer fipspo_seq_sa --variant jan01
+python optimize.py --case cases/halifax-grande-entree --optimizer fipspo_seq_st --variant jan01
+```
+
+The run summary includes modeled and evaluated propulsion energy in MWh alongside
+operating cost and final SOC. A failed sequential solve identifies the speed or
+dispatch stage in `failure_reason`.
+
 Limit each MOSEK-backed CVXPY solve from `case.toml`:
 
 ```toml
 [run]
 solve_time_limit_hours = 12
 ```
+
+Enable cost-aware power-balance repair and Greedy dispatch in `case.toml`.
+
+```toml
+[run]
+prefer_cheaper_generators = true
+```
+
+When more power is needed at port, the evaluator and Greedy controller increase
+online generator output while its marginal fuel cost (including the itinerary's
+fuel price) is below the shore tariff. They use shore power at equal or higher
+generator cost, then draw on remaining generator capacity if shore power is
+insufficient. The evaluator uses the same priority when restoring terminal
+battery charge. Set the option to `false` or omit it to use shore power first.
 
 Weather variants stay in `weather.toml`:
 
@@ -82,8 +111,20 @@ python optimize.py --case cases/halifax-grande-entree --optimizer jopspo_d --var
 route for the downstream speed-power modules. The generated route is saved
 before any optimizer is called.
 
-The SPaCS-derived model fit range can be expanded or tightened per case in
-`case.toml`:
+To fit models across the ship's operating range, enable the option in `case.toml`.
+
+```toml
+[fit_range]
+fit_all_operating_range = true
+```
+
+This fits over speeds from 1 m/s to the configured maximum, the configured
+propulsion power limits, and resistance from zero to the estimated peak total
+thrust within the propeller RPM and shaft-power limits. The setting takes
+precedence over any fitting factors in the same table.
+
+When the option is omitted or `false`, CVXship uses the SPaCS-derived fit range.
+Adjust it per case with the fitting factors shown below.
 
 ```toml
 [fit_range]

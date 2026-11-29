@@ -8,6 +8,7 @@ new_weather = true
 solver_verbose = false
 solve_time_limit_hours = 12
 unit_commitment = false
+prefer_cheaper_generators = true
 ordered_sets = true
 scenarios = ["jan01_synthetic_storm"]
 

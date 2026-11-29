@@ -9,16 +9,20 @@ ALL_OPTIMIZERS = "all"
 SPACS = "spacs"
 GREEDY = "greedy"
 FIPSPO_SA = "fipspo_sa"
+FIPSPO_SEQ_SA = "fipspo_seq_sa"
 FIPSPO_TI = "fipspo_ti"
 FIPSPO_ST = "fipspo_st"
+FIPSPO_SEQ_ST = "fipspo_seq_st"
 JOPSPO_C = "jopspo_c"
 JOPSPO_D = "jopspo_d"
 
 BASELINE_IDS = (SPACS, GREEDY)
 SELECTABLE_OPTIMIZER_IDS = (
     FIPSPO_SA,
+    FIPSPO_SEQ_SA,
     FIPSPO_TI,
     FIPSPO_ST,
+    FIPSPO_SEQ_ST,
     JOPSPO_C,
     JOPSPO_D,
 )
@@ -58,35 +62,58 @@ OPTIMIZER_NAMES = {
             "Environmental Conditions"
         ),
         class_name="FixedPathSpatiallyAveragedSpeedPowerOptimizer",
-        aliases=("FiPSPo SA",),
+        aliases=(
+            "FiPSPo SA",
+            "FiPSe-SA",
+            "FiPSe SA",
+            "fipse_sa",
+            "FiPSe-PA",
+            "FiPSe PA",
+            "fipse_pa",
+        ),
+    ),
+    FIPSPO_SEQ_SA: OptimizerName(
+        id=FIPSPO_SEQ_SA,
+        display_label="FiPSPo-Seq-SA",
+        formal_name=(
+            "Fixed-Path Sequential Speed and Power Optimization with Spatially Averaged "
+            "Environmental Conditions"
+        ),
+        class_name="FixedPathSequentialSpatiallyAveragedSpeedPowerOptimizer",
     ),
     FIPSPO_TI: OptimizerName(
         id=FIPSPO_TI,
         display_label="FiPSPo-TI",
         formal_name="Fixed-Path Speed-Power Optimization, Trajectory-Indexed Environment",
         class_name="FixedPathTrajectoryIndexedSpeedPowerOptimizer",
-        aliases=("FiPSPo TI",),
+        aliases=("FiPSPo TI", "FiPSe-TI", "FiPSe TI", "fipse_ti"),
     ),
     FIPSPO_ST: OptimizerName(
         id=FIPSPO_ST,
         display_label="FiPSPo-ST",
         formal_name="Fixed-Path Speed-Power Optimization, Space-Time Environment",
         class_name="FixedPathSpaceTimeSpeedPowerOptimizer",
-        aliases=("FiPSPo ST",),
+        aliases=("FiPSPo ST", "FiPSe-ST", "FiPSe ST", "fipse_st"),
+    ),
+    FIPSPO_SEQ_ST: OptimizerName(
+        id=FIPSPO_SEQ_ST,
+        display_label="FiPSPo-Seq-ST",
+        formal_name="Fixed-Path Sequential Speed and Power Optimization, Space-Time Environment",
+        class_name="FixedPathSequentialSpaceTimeSpeedPowerOptimizer",
     ),
     JOPSPO_C: OptimizerName(
         id=JOPSPO_C,
         display_label="JoPSPo-C",
         formal_name="Joint Path-Speed-Power Optimization, Continuous-Speed",
         class_name="JointPathContinuousSpeedPowerOptimizer",
-        aliases=("JoPSPo C",),
+        aliases=("JoPSPo C", "JoPSe-C", "JoPSe C", "jopse_c"),
     ),
     JOPSPO_D: OptimizerName(
         id=JOPSPO_D,
         display_label="JoPSPo-D",
         formal_name="Joint Path-Speed-Power Optimization, Discrete-Speed",
         class_name="JointPathDiscreteSpeedPowerOptimizer",
-        aliases=("JoPSPo D",),
+        aliases=("JoPSPo D", "JoPSe-D", "JoPSe D", "jopse_d"),
     ),
 }
 

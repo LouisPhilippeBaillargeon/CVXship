@@ -63,14 +63,14 @@ def _parse_args(argv=None):
         "--text-size",
         choices=PLOT_TEXT_SIZE_CHOICES,
         default="small",
-        help="Use small paper text sizing, default run text sizing, or 'big' presentation-sized text.",
+        help="Use small paper text sizing, default fit-plot text sizing, or 'big' moderately enlarged text.",
     )
     parser.add_argument(
         "--BIG",
         dest="text_size",
         action="store_const",
         const="big",
-        help="Alias for --text-size big.",
+        help="Alias for --text-size big, using moderate compact-plot text.",
     )
     return parser.parse_args(argv)
 

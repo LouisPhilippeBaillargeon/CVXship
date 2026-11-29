@@ -25,6 +25,9 @@ from lib.plotting import (
     MAP_X1_LABEL_KM,
     MAP_X1_SYMBOL,
     MIN_PDF_PAD_INCHES,
+    normalize_plot_text_size,
+    plot_font_scale,
+    _scale_figure_text,
     _strip_plot_titles,
 )
 from lib.utils import dx_dy_km
@@ -386,7 +389,15 @@ class Corner:
 class Set:
     _next_id = 0
 
-    def __init__(self, corners, ax, facecolor="tab:orange", alpha=0.3, id_override=None):
+    def __init__(
+        self,
+        corners,
+        ax,
+        facecolor="tab:orange",
+        alpha=0.3,
+        id_override=None,
+        label_fontsize=8,
+    ):
         if id_override is None:
             self.id = Set._next_id
             Set._next_id += 1
@@ -415,7 +426,7 @@ class Set:
             0.0,
             0.0,
             str(self.id),
-            fontsize=8,
+            fontsize=label_fontsize,
             ha="center",
             va="center",
             color="black",
@@ -463,7 +474,7 @@ def edge_exists_in_any_set(c1, c2, sets):
 
 
 def status(ax, text):
-    ax.set_title(text, fontsize=10)
+    ax.set_title(text, fontsize=getattr(ax, "_cvxship_status_fontsize", 10))
 
 
 def itinerary_port_coordinates(map_info: MapInfo, itinerary) -> list[dict]:
@@ -487,6 +498,9 @@ def itinerary_port_coordinates(map_info: MapInfo, itinerary) -> list[dict]:
 # Set editor
 # ======================================================================
 
+SET_EDITOR_BIG_EXTRA_FONT_SCALE = 1.4
+
+
 class SetEditor:
     def __init__(
         self,
@@ -497,6 +511,7 @@ class SetEditor:
         sets_path=None,
         port_coordinates=None,
         weather_overlay=None,
+        text_size: str | bool = "default",
         cmap="Greys",
         origin="lower",
     ):
@@ -510,6 +525,13 @@ class SetEditor:
         self.sets_path = Path(sets_path)
         self.cmap = cmap
         self.origin = origin
+        self.text_size = normalize_plot_text_size(text_size)
+        self.font_scale = plot_font_scale(self.text_size)
+        if self.text_size == "big":
+            self.font_scale *= SET_EDITOR_BIG_EXTRA_FONT_SCALE
+        self.set_label_fontsize = 8 * self.font_scale
+        self.port_label_fontsize = 8 * self.font_scale
+        self.show_port_labels = self.text_size != "big"
         self.port_coordinates = self._normalize_port_coordinates(port_coordinates)
         self.port_artists = []
         self.weather_overlay = weather_overlay or {}
@@ -542,6 +564,7 @@ class SetEditor:
         self.ax.set_aspect("equal", adjustable="box")
         self.ax.set_xlabel(MAP_X0_LABEL_KM)
         self.ax.set_ylabel(MAP_X1_LABEL_KM)
+        self.ax._cvxship_status_fontsize = 10 * self.font_scale
         status(self.ax, "Click 'New Set'. Drag corners. 'Save All' exports CSVs and artifacts.")
         self._create_port_coordinate_artists()
         self._create_weather_overlay_artists()
@@ -597,10 +620,26 @@ class SetEditor:
             self.btn_weather_wind.on_clicked(lambda event: self.set_weather_overlay_mode("wind"))
             self.btn_weather_irradiance.on_clicked(lambda event: self.set_weather_overlay_mode("irradiance"))
 
+        self._scale_editor_text()
+
         self.fig.canvas.mpl_connect("pick_event", self.on_pick)
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
         self.fig.canvas.mpl_connect("button_release_event", self.on_release)
         self.fig.canvas.mpl_connect("motion_notify_event", self.on_motion)
+
+    def _scale_editor_text(self):
+        _scale_figure_text(self.fig, font_scale=self.font_scale)
+        if self.ax.get_title():
+            self.ax.title.set_fontsize(self.ax._cvxship_status_fontsize)
+
+    def _scale_colorbar_text(self, colorbar):
+        if self.font_scale == 1.0:
+            return
+        colorbar.ax.yaxis.label.set_fontsize(
+            colorbar.ax.yaxis.label.get_fontsize() * self.font_scale
+        )
+        for label in colorbar.ax.get_yticklabels():
+            label.set_fontsize(label.get_fontsize() * self.font_scale)
 
     @staticmethod
     def _normalize_port_coordinates(port_coordinates) -> list[dict]:
@@ -650,7 +689,13 @@ class SetEditor:
         return normalized
 
     @staticmethod
-    def _draw_port_coordinate_artists(ax, port_coordinates):
+    def _draw_port_coordinate_artists(
+        ax,
+        port_coordinates,
+        *,
+        show_labels: bool = True,
+        label_fontsize: float = 8,
+    ):
         if not port_coordinates:
             return []
 
@@ -671,6 +716,9 @@ class SetEditor:
         marker.set_picker(False)
         artists.append(marker)
 
+        if not show_labels:
+            return artists
+
         for port in port_coordinates:
             label = (
                 f"{port['name']}\n"
@@ -682,7 +730,7 @@ class SetEditor:
                 xy=(port["x"], port["y"]),
                 xytext=(7, 7),
                 textcoords="offset points",
-                fontsize=8,
+                fontsize=label_fontsize,
                 color="tab:red",
                 ha="left",
                 va="bottom",
@@ -701,7 +749,12 @@ class SetEditor:
 
     def _create_port_coordinate_artists(self):
         self.port_artists.extend(
-            self._draw_port_coordinate_artists(self.ax, self.port_coordinates)
+            self._draw_port_coordinate_artists(
+                self.ax,
+                self.port_coordinates,
+                show_labels=self.show_port_labels,
+                label_fontsize=self.port_label_fontsize,
+            )
         )
 
     def _weather_arrow_length(self) -> float:
@@ -807,6 +860,7 @@ class SetEditor:
                 pad=0.04,
             )
             self.weather_colorbar.set_label(colorbar_label)
+            self._scale_colorbar_text(self.weather_colorbar)
             status(self.ax, f"Showing {colorbar_label}.")
 
         self.fig.canvas.draw_idle()
@@ -821,7 +875,7 @@ class SetEditor:
         return self.corners_path.parent / "map_builder_current_view.pdf"
 
     @staticmethod
-    def _draw_set_label(ax, set_id: int, xy: np.ndarray):
+    def _draw_set_label(ax, set_id: int, xy: np.ndarray, *, fontsize: float = 8):
         if xy.size == 0:
             return None
         center = xy.mean(axis=0)
@@ -829,7 +883,7 @@ class SetEditor:
             center[0],
             center[1],
             str(set_id),
-            fontsize=8,
+            fontsize=fontsize,
             ha="center",
             va="center",
             color="black",
@@ -859,7 +913,7 @@ class SetEditor:
             )
             patch.set_picker(False)
             ax.add_patch(patch)
-            self._draw_set_label(ax, int(z.id), xy)
+            self._draw_set_label(ax, int(z.id), xy, fontsize=self.set_label_fontsize)
 
     def create_print_figure(self):
         fig, ax = plt.subplots(figsize=(10, 7))
@@ -889,7 +943,13 @@ class SetEditor:
                 colorbar.set_label(self._weather_colorbar_label(self.weather_overlay_mode))
 
         self._draw_sets_on_axes(ax)
-        self._draw_port_coordinate_artists(ax, self.port_coordinates)
+        self._draw_port_coordinate_artists(
+            ax,
+            self.port_coordinates,
+            show_labels=self.show_port_labels,
+            label_fontsize=self.port_label_fontsize,
+        )
+        _scale_figure_text(fig, font_scale=self.font_scale)
 
         ax.set_xlim(self.ax.get_xlim())
         ax.set_ylim(self.ax.get_ylim())
@@ -974,7 +1034,12 @@ class SetEditor:
         for zid, group in df_sets.sort_values(["set_id", "order"]).groupby("set_id"):
             corner_ids = group.sort_values("order")["corner_id"].astype(int).tolist()
             corners = [id_to_corner[cid] for cid in corner_ids]
-            z = Set(corners, self.ax, id_override=int(zid))
+            z = Set(
+                corners,
+                self.ax,
+                id_override=int(zid),
+                label_fontsize=self.set_label_fontsize,
+            )
             z.update_patch()
             self.sets.append(z)
 
@@ -1079,7 +1144,7 @@ class SetEditor:
         order = order_polygon_points(pts)
         ordered_corners = [unique[i] for i in order]
 
-        z = Set(ordered_corners, self.ax)
+        z = Set(ordered_corners, self.ax, label_fontsize=self.set_label_fontsize)
         self.sets.append(z)
         z.update_patch()
 
@@ -1690,6 +1755,7 @@ class MapBuilder:
         import_existing: bool = True,
         weather_overlay: Optional[dict] = None,
         itinerary=None,
+        text_size: str | bool = "default",
     ):
         nav = self.build_or_load_navigability(force=force_nav)
 
@@ -1707,6 +1773,7 @@ class MapBuilder:
             sets_path=self.sets_path,
             port_coordinates=port_coordinates,
             weather_overlay=overlay,
+            text_size=text_size,
             artifact_callback=self.build_set_artifacts,
             origin="lower",
         )

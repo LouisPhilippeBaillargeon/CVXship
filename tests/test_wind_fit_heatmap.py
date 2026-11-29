@@ -57,10 +57,13 @@ def test_calm_water_resistance_comparison_uses_paper_legend_labels(tmp_path, mon
 
     def fake_save(fig, name, show=False, directory=None, **kwargs):
         if name == "calm_water_resistance_comparison":
+            legend = fig.axes[0].get_legend()
             captured["labels"] = [
                 text.get_text()
-                for text in fig.axes[0].get_legend().get_texts()
+                for text in legend.get_texts()
             ]
+            captured["legend_frame"] = legend.get_frame().get_visible()
+            captured["legend_columns"] = legend._ncols
         models_module.plt.close(fig)
 
     monkeypatch.setattr(models_module, "_save_and_maybe_show", fake_save)
@@ -73,9 +76,56 @@ def test_calm_water_resistance_comparison_uses_paper_legend_labels(tmp_path, mon
 
     assert captured["labels"] == [
         "Molland",
-        "Quadratic approximation",
+        "Quadratic",
         "Convex polynomial",
     ]
+    assert captured["legend_frame"] is True
+    assert captured["legend_columns"] == 3
+
+
+def test_calm_water_big_text_uses_moderate_compact_fit_scale(tmp_path, monkeypatch):
+    model = object.__new__(CalmWaterModel)
+    model.ship = SimpleNamespace(
+        info=SimpleNamespace(max_speed=10.0, rho_water=1025.0),
+        hull=SimpleNamespace(total_wet_area=100.0),
+    )
+    model.fit_range = FitRange(
+        min_speed=1.0,
+        max_speed=3.0,
+        min_resistance=0.0,
+        max_resistance=1.0,
+        min_prop_power=0.0,
+        max_prop_power=1.0,
+    )
+    model.res_coeffs = np.array([0.0, 0.1, 0.2, 0.0, 0.0])
+    model.constant_speed_baseline_average_speed = lambda: 2.0
+    model.compute_C = lambda speed: 0.01 + 0.001 * float(speed)
+    model.compute_resistance = lambda speed: 0.02 * float(speed) ** 2
+    captured = []
+
+    def fake_save(fig, name, show=False, directory=None, **kwargs):
+        captured.append(kwargs["font_scale"])
+        models_module.plt.close(fig)
+
+    monkeypatch.setattr(models_module, "_save_and_maybe_show", fake_save)
+
+    model.plot_calm_water_models_ieee(
+        nb_points=3,
+        fit_if_needed=False,
+        output_root=tmp_path,
+        text_size="big",
+    )
+
+    assert captured
+    assert all(
+        font_scale == pytest.approx(models_module.SINGLE_FIT_BIG_PLOT_FONT_SCALE)
+        for font_scale in captured
+    )
+    assert (
+        models_module.plot_font_scale("small")
+        < captured[0]
+        < models_module.plot_font_scale("big")
+    )
 
 
 def test_records_and_saves_worst_and_best_wind_fit_heatmaps(tmp_path):

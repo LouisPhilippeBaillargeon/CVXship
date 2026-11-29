@@ -108,6 +108,67 @@ def test_set_editor_draws_non_pickable_port_coordinates(tmp_path):
         plt.close(editor.fig)
 
 
+def test_set_editor_big_text_hides_port_annotations_and_scales_print_text(tmp_path):
+    corners_path = tmp_path / "corners.csv"
+    sets_path = tmp_path / "sets.csv"
+    pd.DataFrame({
+        "corner_id": [0, 1, 2, 3],
+        "x": [0.1, 0.6, 0.6, 0.1],
+        "y": [0.1, 0.1, 0.6, 0.6],
+    }).to_csv(corners_path, index=False)
+    pd.DataFrame({
+        "set_id": [0, 0, 0, 0],
+        "order": [0, 1, 2, 3],
+        "corner_id": [0, 1, 2, 3],
+    }).to_csv(sets_path, index=False)
+
+    default_editor = SetEditor(
+        nav=np.ones((2, 2), dtype=float),
+        artifact_callback=lambda **kwargs: None,
+        pixel_extent=[0.0, 1.0, 0.0, 1.0],
+        corners_path=tmp_path / "default_corners.csv",
+        sets_path=tmp_path / "default_sets.csv",
+    )
+    big_editor = SetEditor(
+        nav=np.ones((2, 2), dtype=float),
+        artifact_callback=lambda **kwargs: None,
+        pixel_extent=[0.0, 1.0, 0.0, 1.0],
+        corners_path=corners_path,
+        sets_path=sets_path,
+        port_coordinates=[
+            {"name": "Origin", "x": 0.2, "y": 0.3, "lat": 44.0, "lon": -63.0},
+        ],
+        text_size="big",
+    )
+
+    print_fig = None
+    try:
+        default_axis_fontsize = default_editor.ax.xaxis.label.get_fontsize()
+        assert big_editor.ax.xaxis.label.get_fontsize() > default_axis_fontsize * 1.8
+        assert np.isclose(
+            big_editor.btn_print.label.get_fontsize(),
+            default_editor.btn_print.label.get_fontsize(),
+        )
+        assert len(big_editor.port_artists) == 1
+        assert not any(hasattr(artist, "get_text") for artist in big_editor.port_artists)
+
+        big_editor.import_from_csv(corners_path, sets_path)
+        print_fig = big_editor.create_print_figure()
+        map_ax = print_fig.axes[0]
+        labels = [text.get_text() for text in map_ax.texts]
+        set_label = next(text for text in map_ax.texts if text.get_text() == "0")
+
+        assert "0" in labels
+        assert not any("Origin" in label for label in labels)
+        assert set_label.get_fontsize() > 14
+        assert map_ax.xaxis.label.get_fontsize() > default_axis_fontsize * 1.8
+    finally:
+        if print_fig is not None:
+            plt.close(print_fig)
+        plt.close(big_editor.fig)
+        plt.close(default_editor.fig)
+
+
 def test_set_editor_print_figure_includes_current_visible_layers(tmp_path):
     corners_path = tmp_path / "corners.csv"
     sets_path = tmp_path / "sets.csv"

@@ -14,6 +14,7 @@ from lib.load_params import Ship, Generator
 from lib.paths import B_SERIES_CQ, B_SERIES_CT, PLOTS
 from lib.utils import bisection
 from lib.plotting import (
+    DEFAULT_PLOT_FONT_SIZE,
     MIN_PDF_PAD_INCHES,
     set_ieee_plot_style,
     _finalize_axis,
@@ -41,12 +42,18 @@ PROPELLER_THRUST_LABEL = r"$F^{p,t}_\text{prop}$ [MN]"
 PROPELLER_POWER_LABEL = r"$P^{p,t}_\text{prop}$ [MW]"
 PROPELLER_POWER_ERROR_LABEL = r"$\Delta P^{p,t}_\text{prop}$ [MW]"
 SINGLE_FIT_PLOT_TEXT_SIZE = "small"
+# Compact fit figures use top legends that crowd the axes at the global big scale.
+SINGLE_FIT_BIG_PLOT_FONT_SIZE = 12
+SINGLE_FIT_BIG_PLOT_FONT_SCALE = SINGLE_FIT_BIG_PLOT_FONT_SIZE / DEFAULT_PLOT_FONT_SIZE
+SINGLE_FIT_BIG_PLOT_FIGSIZE = (5.8, 3.4)
 
 
 def _single_fit_plot_font_scale(text_size: str | bool = "default") -> float:
     text_size = normalize_plot_text_size(text_size)
     if text_size == "default":
         text_size = SINGLE_FIT_PLOT_TEXT_SIZE
+    if text_size == "big":
+        return SINGLE_FIT_BIG_PLOT_FONT_SCALE
     return plot_font_scale(text_size)
 
 
@@ -243,6 +250,7 @@ class FitRange:
     max_resistance: float
     min_prop_power: float
     max_prop_power: float
+    fit_all_operating_range: bool = False
 
     @classmethod
     def initial_from_ship(cls, ship: Ship) -> "FitRange":
@@ -257,6 +265,24 @@ class FitRange:
             min_prop_power=float(min_prop_pow),
             max_prop_power=float(max_prop_pow),
         )
+
+    @classmethod
+    def full_operating_range(cls, ship: Ship) -> "FitRange":
+        fit_range = cls.initial_from_ship(ship)
+        if not np.isfinite(fit_range.max_speed) or fit_range.max_speed <= fit_range.min_speed:
+            raise ValueError("Full operating range requires a ship maximum speed above 1 m/s.")
+
+        fit_range.fit_all_operating_range = True
+        propulsion = PropulsionModel(
+            ship=ship,
+            grid_granularity=40,
+            pitch_granularity=1,
+            fit_range=fit_range,
+        )
+        fit_range.max_resistance = (
+            ship.propulsion.nb_propellers * propulsion.maximum_operating_thrust()
+        )
+        return fit_range
 
     @classmethod
     def from_solution(
@@ -693,7 +719,7 @@ class CalmWaterModel:
             Optional subfolder inside PLOTS.
         text_size : str
             Use "default" or "small" for paper-scaled text, or "big" for
-            presentation-sized text matching the previous enlarged plot style.
+            moderately enlarged text on compact fit plots.
         file_format : str
             Deprecated; plots are always saved as compact PDF files.
         pad_inches : float
@@ -768,12 +794,13 @@ class CalmWaterModel:
         R_true = np.asarray(R_true)
         R_nominal_C = np.asarray(R_nominal_C)
         R_convex = np.asarray(R_convex)
+        figsize = SINGLE_FIT_BIG_PLOT_FIGSIZE if text_size == "big" else None
 
         # ---------------------------------
         # Plot C(v)
         # ---------------------------------
         evaluated_cd_label = r"$\tilde{c}_\text{d}$"
-        fig, ax = plt.subplots()
+        fig, ax = plt.subplots(figsize=figsize)
         ax.plot(
             speeds,
             C_values,
@@ -796,11 +823,13 @@ class CalmWaterModel:
             ylabel=RESISTANCE_COEFFICIENT_LABEL,
         )
         ax.legend(
-            loc="lower center",
-            bbox_to_anchor=(0.5, 1.02),
+            loc="upper left",
             ncol=2,
-            fontsize=10,
-            frameon=False,
+            fontsize=DEFAULT_PLOT_FONT_SIZE,
+            frameon=True,
+            edgecolor="black",
+            facecolor="white",
+            framealpha=1.0,
             borderaxespad=0.0,
             handlelength=1.3,
             handletextpad=0.35,
@@ -819,7 +848,7 @@ class CalmWaterModel:
         # ---------------------------------
         # Plot resistance comparison
         # ---------------------------------
-        fig, ax = plt.subplots()
+        fig, ax = plt.subplots(figsize=figsize)
         ax.plot(
             speeds,
             R_true,
@@ -835,7 +864,7 @@ class CalmWaterModel:
             color="tab:blue",
             linestyle=(0, (5, 2)),
             linewidth=1.5,
-            label="Quadratic approximation",
+            label="Quadratic",
             zorder=3,
         )
 
@@ -856,11 +885,13 @@ class CalmWaterModel:
             ylabel=CALM_WATER_RESISTANCE_LABEL,
         )
         ax.legend(
-            loc="lower center",
-            bbox_to_anchor=(0.5, 1.02),
+            loc="upper left",
             ncol=3,
-            fontsize=10,
-            frameon=False,
+            fontsize=DEFAULT_PLOT_FONT_SIZE,
+            frameon=True,
+            edgecolor="black",
+            facecolor="white",
+            framealpha=1.0,
             borderaxespad=0.0,
             handlelength=1.2,
             handletextpad=0.35,
@@ -2169,7 +2200,12 @@ class PropulsionModel:
         self.min_ua = (1.0 - self.ship.propulsion.wake_fraction) * self.fit_range.min_speed
         self.max_ua = (1.0 - self.ship.propulsion.wake_fraction) * self.fit_range.max_speed
         self.min_thrust = self.fit_range.min_resistance/self.ship.propulsion.nb_propellers
-        self.pitches = np.linspace(self.ship.propulsion.min_pitch,self.ship.propulsion.max_pitch,self.pitch_granularity)
+        full_range = self.fit_range.fit_all_operating_range
+        min_pitch = self.ship.propulsion.min_pitch
+        max_pitch = self.ship.propulsion.max_pitch
+        if full_range and max_pitch - min_pitch >= eps:
+            self.pitch_granularity = max(self.pitch_granularity, 21)
+        self.pitches = np.linspace(min_pitch, max_pitch, self.pitch_granularity)
         self.physical_max_ua = (
             (1.0 - self.ship.propulsion.wake_fraction)
             * self.ship.info.max_speed
@@ -2178,17 +2214,45 @@ class PropulsionModel:
             float(self.compute_thrust(0.0, self.ship.propulsion.max_n, pitch))
             for pitch in self.pitches
         )
-        self.max_thrust = 0
-        self.max_J = np.zeros(len(self.pitches))
-        for p in range(len(self.pitches)):
-            Thrust = self.compute_thrust(self.min_ua, self.ship.propulsion.max_n,self.pitches[p])
-            if Thrust>self.max_thrust:
-                self.max_thrust = Thrust
-        if self.max_thrust>self.fit_range.max_resistance/self.ship.propulsion.nb_propellers:
-            self.max_thrust = self.fit_range.max_resistance/self.ship.propulsion.nb_propellers
+        self.max_thrust = self.fit_range.max_resistance / self.ship.propulsion.nb_propellers
+        if not full_range:
+            max_thrust_at_min_ua = max(
+                float(self.compute_thrust(self.min_ua, self.ship.propulsion.max_n, pitch))
+                for pitch in self.pitches
+            )
+            self.max_thrust = min(self.max_thrust, max(0.0, max_thrust_at_min_ua))
+        self.max_J = np.asarray([self.compute_max_J(pitch) for pitch in self.pitches])
 
-        for p in range(len(self.pitches)):
-            self.max_J[p] = self.compute_max_J(self.pitches[p])
+    def maximum_operating_thrust(self) -> float:
+        """Estimate peak thrust per propeller in MN across the operating speeds and pitches."""
+        spec = self.ship.propulsion
+        advance_speeds = np.linspace(self.min_ua, self.max_ua, 1001)
+        peak_thrust = 0.0
+        for pitch, max_j in zip(self.pitches, self.max_J):
+            # The positive-thrust branch starts at the zero-thrust advance ratio.
+            zero_thrust_rotation = advance_speeds / (max_j * spec.D)
+            can_rotate = zero_thrust_rotation <= spec.max_n
+            speeds = advance_speeds[can_rotate]
+            lower = zero_thrust_rotation[can_rotate]
+            upper = np.full_like(lower, spec.max_n)
+            within_power_at_max_rotation = self.compute_power(speeds, upper, pitch) <= spec.max_pow
+
+            # Find the highest rotation allowed by shaft power at each speed.
+            for _ in range(40):
+                midpoint = 0.5 * (lower + upper)
+                within_power = self.compute_power(speeds, midpoint, pitch) <= spec.max_pow
+                lower = np.where(within_power, midpoint, lower)
+                upper = np.where(within_power, upper, midpoint)
+
+            rotation = np.where(within_power_at_max_rotation, spec.max_n, lower)
+            power = self.compute_power(speeds, rotation, pitch)
+            feasible = (power >= spec.min_pow - eps) & (power <= spec.max_pow)
+            thrust = self.compute_thrust(speeds, rotation, pitch)
+            peak_thrust = max(peak_thrust, float(np.max(thrust, where=feasible, initial=0.0)))
+
+        if not np.isfinite(peak_thrust) or peak_thrust <= 0.0:
+            raise ValueError("No positive propeller thrust is available in the full operating range.")
+        return peak_thrust
 
     def has_fit_grid(self) -> bool:
         return (
@@ -2286,7 +2350,7 @@ class PropulsionModel:
         KQ = self.compute_KQ(J,pitch)
         Q = self.ship.info.rho_water * (self.ship.propulsion.D**5) * KQ * abs(n) * n    # torque
         Power = (2*np.pi * n * Q)/1000000
-        return max(Power,0)
+        return np.maximum(Power, 0.0)
 
     def compute_max_J(self,pitch):
         #compute max J (0 thrust value)

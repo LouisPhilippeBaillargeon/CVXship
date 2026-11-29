@@ -2,8 +2,9 @@ from dataclasses import dataclass, field
 from collections import deque
 import json
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
+from typing import ClassVar, Optional, List, Dict, Tuple
 import cvxpy as cp
+from cvxpy.error import SolverError
 import numpy as np
 import pandas as pd
 import time
@@ -18,6 +19,8 @@ from lib.weather_interpolation import build_path_segment_weather_inputs, interpo
 from lib.debug_diagnostics import record_optimizer_debug
 from lib.optimizer_names import (
     FIPSPO_SA,
+    FIPSPO_SEQ_SA,
+    FIPSPO_SEQ_ST,
     FIPSPO_ST,
     FIPSPO_TI,
     JOPSPO_C,
@@ -31,7 +34,6 @@ from lib.logging_utils import solve_with_logging
 
 _CVXPY_SUCCESS_STATUSES = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
 _SPACS_LABEL = optimizer_display_label(SPACS)
-_FIPSPO_ST_LABEL = optimizer_display_label(FIPSPO_ST)
 _FIPSPO_TI_LABEL = optimizer_display_label(FIPSPO_TI)
 _JOPSPO_D_LABEL = optimizer_display_label(JOPSPO_D)
 _JOPSPO_C_LABEL = optimizer_display_label(JOPSPO_C)
@@ -52,6 +54,78 @@ def _solver_succeeded(problem, optimizer_name: str) -> bool:
             "using the solution, but it is not an exact optimal solve."
         )
     return status in _CVXPY_SUCCESS_STATUSES
+
+
+def _solve_optimizer_problem(runner, problem, optimizer_name: str, *, verbose: bool, solve_kind: str):
+    start_solve = time.time()
+    try:
+        solve_with_logging(
+            problem,
+            solver=cp.MOSEK,
+            echo_verbose=verbose,
+        )
+    except SolverError as exc:
+        solve_time = time.time() - start_solve
+        solver_status = getattr(problem, "status", None) or "solver_error"
+        runner.solver_status = solver_status
+        runner.solve_time = solve_time
+        runner.failure_reason = f"solver_error:{exc}"
+        runner.sol = None
+        log.error(
+            "%s optimization solver failed after %.2f seconds: %s",
+            optimizer_name,
+            solve_time,
+            exc,
+        )
+        if problem.solver_stats is not None:
+            log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
+        return False
+
+    solve_time = time.time() - start_solve
+    log.debug("AFTER SOLVE: status = %s value = %s", problem.status, problem.value)
+    log.debug("%s solve time (wall clock): %.2f seconds", solve_kind, solve_time)
+    if problem.solver_stats is not None:
+        log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
+    runner.solver_status = problem.status
+    runner.solve_time = solve_time
+    return True
+
+
+def _solve_fixed_path_problem(runner, problem, label, *, verbose, stage=None):
+    solve_label = label if stage is None else f"{label} {stage} stage"
+    speed_time, speed_status = (0.0, None)
+    if stage == "dispatch":
+        speed_time, speed_status = runner.solve_time, runner.solver_status
+
+    solved = _solve_optimizer_problem(
+        runner, problem, solve_label, verbose=verbose, solve_kind="Fixed path"
+    )
+    runner.solve_time += speed_time
+    if solved and _solver_succeeded(problem, solve_label):
+        if speed_status == cp.OPTIMAL_INACCURATE:
+            runner.solver_status = speed_status
+        return True
+
+    if solved:
+        log.error("%s optimization status: %s", solve_label, problem.status)
+        runner.failure_reason = f"solver_status:{problem.status}"
+    if stage is not None:
+        runner.failure_reason = f"{stage}_stage:{runner.failure_reason}"
+    return False
+
+
+def _solve_fixed_path_speed_stage(runner, constraints, prop_power, timestep_dt_h, label, *, verbose):
+    problem = cp.Problem(cp.Minimize(timestep_dt_h @ prop_power), constraints)
+    if not _solve_fixed_path_problem(runner, problem, label, verbose=verbose, stage="speed"):
+        return False
+
+    runner.optimizer_propulsion_energy_mwh = float(problem.value)
+    log.progress(
+        "[RUN] %s fixed propulsion demand at %.3f MWh for dispatch",
+        label,
+        runner.optimizer_propulsion_energy_mwh,
+    )
+    return True
 
 
 def _require_convex_ship_models(runner, optimizer_name: str) -> None:
@@ -218,6 +292,7 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
     }
 
     if propulsion_model is not None and ship is not None:
+        full_range = getattr(getattr(propulsion_model, "fit_range", None), "fit_all_operating_range", False)
         advance_speed = (
             np.asarray(sol.speed_rel_water_mag, dtype=float)
             * (1.0 - float(ship.propulsion.wake_fraction))
@@ -229,8 +304,8 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
             float(propulsion_model.max_ua),
             key="propulsion_advance_speed_outside_fit_range",
             message="Optimizer advance speed is outside the propulsion power-fit range.",
-            lower_parameter="lower_speed_factor",
-            upper_parameter="upper_speed_factor",
+            lower_parameter=None if full_range else "lower_speed_factor",
+            upper_parameter=None if full_range else "upper_speed_factor",
         )
         if rec is not None:
             warnings[rec[0]] = rec[1]
@@ -246,8 +321,8 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
             float(propulsion_model.max_thrust),
             key="propulsion_resistance_outside_fit_range",
             message="Optimizer resistance per propeller is outside the propulsion power-fit range.",
-            lower_parameter="lower_res_factor",
-            upper_parameter="upper_res_factor",
+            lower_parameter=None if full_range else "lower_res_factor",
+            upper_parameter=None if full_range else "upper_res_factor",
         )
         if rec is not None:
             warnings[rec[0]] = rec[1]
@@ -255,6 +330,7 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
     if wind_model is not None and ship is not None:
         bounds = _wind_fit_speed_bounds(wind_model, ship)
         if bounds is not None:
+            full_range = getattr(getattr(wind_model, "fit_range", None), "fit_all_operating_range", False)
             rec = _range_violation_record(
                 sol,
                 sol.speed_mag,
@@ -262,8 +338,8 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
                 bounds[1],
                 key="wind_speed_outside_fit_range",
                 message="Optimizer ship speed is outside the wind model fit range.",
-                lower_parameter="lower_speed_factor",
-                upper_parameter="upper_speed_factor",
+                lower_parameter=None if full_range else "lower_speed_factor",
+                upper_parameter=None if full_range else "upper_speed_factor",
             )
             if rec is not None:
                 warnings[rec[0]] = rec[1]
@@ -386,6 +462,25 @@ class Solution:
     fit_range_warnings    : Dict = field(default_factory=dict)
     optimizer_estimated_cost: Optional[float] = None
     evaluation_delta_cost : Optional[float] = None
+    optimizer_propulsion_energy_mwh: Optional[float] = None
+
+    @property
+    def propulsion_energy_mwh(self) -> Optional[float]:
+        power = np.asarray(self.prop_power, dtype=float)
+        if power.ndim == 2 and self.segment_dt_h is not None:
+            durations = np.asarray(self.segment_dt_h, dtype=float)
+        elif self.timestep_dt_h is not None:
+            durations = np.asarray(self.timestep_dt_h, dtype=float)
+            if power.ndim == 2:
+                durations = np.repeat(durations[:, None] / power.shape[1], power.shape[1], axis=1)
+        else:
+            return None
+
+        if power.shape != durations.shape:
+            return None
+        active = durations > 0.0
+        energy = float(np.sum(power[active] * durations[active]))
+        return energy if np.isfinite(energy) else None
 
 
 @dataclass
@@ -1797,22 +1892,14 @@ class JointPathDiscreteSpeedPowerOptimizer:
         # ================================================= SOLVE ======================================================
         problem = cp.Problem(objective, constraints)
 
-        start_solve = time.time()
-
-        solve_with_logging(
+        if not _solve_optimizer_problem(
+            self,
             problem,
-            solver=cp.MOSEK,
-            echo_verbose=verbose,
-        )
-
-        solve_time = time.time() - start_solve
-
-        log.debug("AFTER SOLVE: status = %s value = %s", problem.status, problem.value)
-        log.debug("MICP solve time (wall clock): %.2f seconds", solve_time)
-        if problem.solver_stats is not None:
-            log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
-        self.solver_status = problem.status
-        self.solve_time = solve_time
+            _JOPSPO_D_LABEL,
+            verbose=verbose,
+            solve_kind="MICP",
+        ):
+            return 0
 
         # ================================================= RESULTS ====================================================
         if _solver_succeeded(problem, _JOPSPO_D_LABEL):
@@ -1859,7 +1946,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
 
             self.sol = Solution(
                 estimated_cost          = problem.value,
-                solve_time              = solve_time,
+                solve_time              = self.solve_time,
                 T_future                = T_future,
                 instant_sail            = instant_sail,
                 port_idx                = port_idx,
@@ -2536,25 +2623,17 @@ class JointPathContinuousSpeedPowerOptimizer:
         # ================================================= SOLVE ======================================================
         problem = cp.Problem(objective, constraints)
 
-        start_solve = time.time()
-
-        solve_with_logging(
+        active_label = _JOPSPO_C_LABEL
+        if not _solve_optimizer_problem(
+            self,
             problem,
-            solver=cp.MOSEK,
-            echo_verbose=verbose,
-        )
-
-        solve_time = time.time() - start_solve
-
-        log.debug("AFTER SOLVE: status = %s value = %s", problem.status, problem.value)
-        log.debug("MICP solve time (wall clock): %.2f seconds", solve_time)
-        if problem.solver_stats is not None:
-            log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
-        self.solver_status = problem.status
-        self.solve_time = solve_time
+            active_label,
+            verbose=verbose,
+            solve_kind="MICP",
+        ):
+            return 0
 
         # ================================================= RESULTS ====================================================
-        active_label = _JOPSPO_C_LABEL
 
         if _solver_succeeded(problem, active_label):
             gen_on_out = _value_array(generator_dispatch.gen_on)
@@ -2584,7 +2663,7 @@ class JointPathContinuousSpeedPowerOptimizer:
 
             self.sol = Solution(
                 estimated_cost          = problem.value,
-                solve_time              = solve_time,
+                solve_time              = self.solve_time,
                 T_future                = T_future,
                 instant_sail            = instant_sail,
                 port_idx                = port_idx,
@@ -2689,6 +2768,9 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
     waypoints           : np.ndarray
     path_set_ids       : List[int]
 
+    optimizer_id: ClassVar[str] = FIPSPO_ST
+    sequential_speed_power: ClassVar[bool] = False
+
     sol: Optional[Solution] = field(default=None, init=False)
     wind_model_path: Optional[WindModel1D] = field(default=None, init=False)
     sampled_current_x_path: Optional[np.ndarray] = field(default=None, init=False)
@@ -2700,6 +2782,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
     solver_status: Optional[str] = field(default=None, init=False)
     solve_time: Optional[float] = field(default=None, init=False)
     failure_reason: Optional[str] = field(default=None, init=False)
+    optimizer_propulsion_energy_mwh: Optional[float] = field(default=None, init=False)
 
     def _precompute_path_segment_weather_models(
         self,
@@ -2708,8 +2791,9 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         timestep_dt_h: np.ndarray,
         T_future: int,
     ):
+        label = optimizer_display_label(self.optimizer_id)
         if self.nc_sources is None:
-            raise ValueError("FiPSPo-ST requires nc_sources prepared from weather.toml.")
+            raise ValueError(f"{label} requires nc_sources prepared from weather.toml.")
 
         weather_inputs = build_path_segment_weather_inputs(
             self.nc_sources,
@@ -2743,9 +2827,9 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             diagnostic_wind_samples=weather_inputs["diagnostic_wind_samples"],
         )
 
-        log.debug("[FiPSPo-ST] fitted path-segment sampled wind models")
-        log.debug("[FiPSPo-ST] sampled current_x first segment: %s", current_x_path[0, :5])
-        log.debug("[FiPSPo-ST] sampled irradiance first segment: %s", irradiance_path[0, :5])
+        log.debug("[%s] fitted path-segment sampled wind models", label)
+        log.debug("[%s] sampled current_x first segment: %s", label, current_x_path[0, :5])
+        log.debug("[%s] sampled irradiance first segment: %s", label, irradiance_path[0, :5])
 
     def optimize(
         self,
@@ -2759,7 +2843,11 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
     ):
         constraints = []
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _FIPSPO_ST_LABEL)
+        self.sol = None
+        self.failure_reason = None
+        self.optimizer_propulsion_energy_mwh = None
+        label = optimizer_display_label(self.optimizer_id)
+        _require_convex_ship_models(self, label)
 
         if self.states.timesteps_completed >= self.itinerary.nb_timesteps:
             raise ValueError("No timesteps left to optimize; trip is finished.")
@@ -2937,7 +3025,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
                     if allowed_set_mask[t, s] < 0.5:
                         constraints += [path_set_selection[t, s] == 0]
 
-            log.debug("Restricted %s segments to base +/- %s.", _FIPSPO_ST_LABEL, base_set_radius)
+            log.debug("Restricted %s segments to base +/- %s.", label, base_set_radius)
 
         # ================================= SPEED =================================
         step_distance = cp.Variable(T_future, nonneg=True)
@@ -3060,7 +3148,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
 
 
         if self.wind_model_path is None:
-            raise ValueError("FiPSPo-ST path-sampled wind model was not fitted.")
+            raise ValueError(f"{label} path-sampled wind model was not fitted.")
         WIND_BIG_M = float(self.wind_model_path.big_m_resistance)
 
         constraints += [wind_resistance <= WIND_BIG_M]
@@ -3162,6 +3250,18 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             else:
                 constraints += [prop_power[t] == 0]
 
+        dispatch_prop_power = prop_power
+        dispatch_set_selection = path_set_selection
+        if self.sequential_speed_power:
+            if not _solve_fixed_path_speed_stage(
+                self, constraints, prop_power, timestep_dt_h, label, verbose=verbose
+            ):
+                return 0
+            dispatch_prop_power = cp.Constant(prop_power.value)
+            # At an exact waypoint, distance alone does not identify the selected segment.
+            dispatch_set_selection = cp.Constant(np.rint(path_set_selection.value))
+            constraints = []
+
         # ================================= SOLAR POWER =================================
         solar_power = cp.Variable(T_future, nonneg=True)
         irr_seg = np.asarray(self.sampled_irradiance_path, dtype=float)
@@ -3172,8 +3272,8 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             )
 
         irr_avg = 0.5 * (
-            cp.sum(cp.multiply(path_set_selection[:-1, :], irr_seg.T), axis=1)
-            + cp.sum(cp.multiply(path_set_selection[1:, :], irr_seg.T), axis=1)
+            cp.sum(cp.multiply(dispatch_set_selection[:-1, :], irr_seg.T), axis=1)
+            + cp.sum(cp.multiply(dispatch_set_selection[1:, :], irr_seg.T), axis=1)
         )
 
         constraints += [solar_power <= self.ship.solarPanels.area * self.ship.solarPanels.efficiency * irr_avg]
@@ -3237,7 +3337,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         for t in range(T_future):
             constraints += [
                 cp.sum(generation_power[:, t], axis=0)
-                == prop_power[t]
+                == dispatch_prop_power[t]
                 + auxiliary_power[t]
                 - solar_power[t]
                 - battery_discharge[t]
@@ -3256,26 +3356,13 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         # ================================= SOLVE =================================
         problem = cp.Problem(objective, constraints)
 
-        start_solve = time.time()
-
-        solve_with_logging(
+        if not _solve_fixed_path_problem(
+            self,
             problem,
-            solver=cp.MOSEK,
-            echo_verbose=verbose,
-        )
-
-        solve_time = time.time() - start_solve
-
-        log.debug("AFTER SOLVE: status = %s value = %s", problem.status, problem.value)
-        log.debug("Fixed path solve time (wall clock): %.2f seconds", solve_time)
-        if problem.solver_stats is not None:
-            log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
-        self.solver_status = problem.status
-        self.solve_time = solve_time
-
-        if not _solver_succeeded(problem, _FIPSPO_ST_LABEL):
-            log.error("%s optimization status: %s", _FIPSPO_ST_LABEL, problem.status)
-            self.failure_reason = f"solver_status:{problem.status}"
+            label,
+            verbose=verbose,
+            stage="dispatch" if self.sequential_speed_power else None,
+        ):
             return 0
 
         # ================================= RESULTS =================================
@@ -3283,11 +3370,11 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         _assert_fixed_path_single_waypoint_per_timestep(
             D_breaks,
             d_opt,
-            _FIPSPO_ST_LABEL,
+            label,
             waypoints=waypoints,
             path_set_ids=path_set_ids,
         )
-        set_selection_value = np.asarray(path_set_selection.value, dtype=float)
+        set_selection_value = np.asarray(dispatch_set_selection.value, dtype=float)
 
         set_selection_full = np.zeros((T_future + 1, self.map.nb_sets), dtype=float)
         for s, actual_set_id in enumerate(path_set_ids):
@@ -3328,7 +3415,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
 
         self.sol = Solution(
             estimated_cost=problem.value,
-            solve_time              = solve_time,
+            solve_time              = self.solve_time,
             T_future=T_future,
             instant_sail=instant_sail,
             port_idx=port_idx,
@@ -3373,7 +3460,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             generator_transition_cost=generator_transition_cost,
             generator_unit_commitment=unit_commitment,
             zone_membership_binary_count=self.zone_membership_binary_count,
-            solver_status=problem.status,
+            solver_status=self.solver_status,
         )
         annotate_fit_range_warnings(
             self.sol,
@@ -3386,11 +3473,11 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             ship=self.ship,
         )
         record_optimizer_debug(
-            _FIPSPO_ST_LABEL,
+            label,
             self,
             {
-                "mode": FIPSPO_ST,
-                "path_set_selection": path_set_selection.value,
+                "mode": self.optimizer_id,
+                "path_set_selection": set_selection_value,
                 "ship_speed_split_value": np.stack(
                     [
                         np.asarray(ship_speed_x_split.value),
@@ -3419,6 +3506,13 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         )
 
         return 1
+
+
+class FixedPathSequentialSpaceTimeSpeedPowerOptimizer(FixedPathSpaceTimeSpeedPowerOptimizer):
+    """Minimize propulsion energy, then dispatch with the segment schedule fixed."""
+
+    optimizer_id = FIPSPO_SEQ_ST
+    sequential_speed_power = True
 
 
 def _fixed_path_equidistant_sample_points(waypoints, n_points: int = 10):
@@ -3469,6 +3563,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
     weather_sampling_mode: str = "trajectory_midpoint"
     spatial_average_sample_count: int = 10
     optimizer_id: str = FIPSPO_TI
+    sequential_speed_power: ClassVar[bool] = False
 
     sol: Optional[Solution] = field(default=None, init=False)
     ref: Optional[dict] = field(default=None, init=False)
@@ -3484,6 +3579,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
     solver_status: Optional[str] = field(default=None, init=False)
     solve_time: Optional[float] = field(default=None, init=False)
     failure_reason: Optional[str] = field(default=None, init=False)
+    optimizer_propulsion_energy_mwh: Optional[float] = field(default=None, init=False)
 
     def _optimizer_label(self):
         return optimizer_display_label(self.optimizer_id)
@@ -3650,6 +3746,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         constraints = []
         self.zone_membership_binary_count = 0
         self.failure_reason = None
+        self.optimizer_propulsion_energy_mwh = None
         self.sol = None
         optimizer_label = self._optimizer_label()
         _require_convex_ship_models(self, optimizer_label)
@@ -3897,6 +3994,15 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             else:
                 constraints += [prop_power[t] == 0]
 
+        dispatch_prop_power = prop_power
+        if self.sequential_speed_power:
+            if not _solve_fixed_path_speed_stage(
+                self, constraints, prop_power, timestep_dt_h, optimizer_label, verbose=verbose
+            ):
+                return 0
+            dispatch_prop_power = cp.Constant(prop_power.value)
+            constraints = []
+
         # ================================= SOLAR POWER =================================
         solar_power = cp.Variable(T_future, nonneg=True)
         constraints += [
@@ -3965,7 +4071,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         for t in range(T_future):
             constraints += [
                 cp.sum(generation_power[:, t], axis=0)
-                == prop_power[t]
+                == dispatch_prop_power[t]
                 + auxiliary_power[t]
                 - solar_power[t]
                 - battery_discharge[t]
@@ -3984,24 +4090,13 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         # ================================= SOLVE =================================
         problem = cp.Problem(objective, constraints)
 
-        start_solve = time.time()
-        solve_with_logging(
+        if not _solve_fixed_path_problem(
+            self,
             problem,
-            solver=cp.MOSEK,
-            echo_verbose=verbose,
-        )
-        solve_time = time.time() - start_solve
-
-        log.debug("AFTER SOLVE: status = %s value = %s", problem.status, problem.value)
-        log.debug("Fixed path solve time (wall clock): %.2f seconds", solve_time)
-        if problem.solver_stats is not None:
-            log.debug("MOSEK reported solve time: %s seconds", problem.solver_stats.solve_time)
-        self.solver_status = problem.status
-        self.solve_time = solve_time
-
-        if not _solver_succeeded(problem, optimizer_label):
-            log.error("%s optimization status: %s", optimizer_label, problem.status)
-            self.failure_reason = f"solver_status:{problem.status}"
+            optimizer_label,
+            verbose=verbose,
+            stage="dispatch" if self.sequential_speed_power else None,
+        ):
             return 0
 
         # ================================= RESULTS =================================
@@ -4040,7 +4135,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         shore_power_cost = np.asarray(shore_power.value).astype(float) * shore_cost.astype(float)
         self.sol = Solution(
             estimated_cost=problem.value,
-            solve_time              = solve_time,
+            solve_time              = self.solve_time,
             T_future=T_future,
             instant_sail=instant_sail,
             port_idx=port_idx,
@@ -4085,7 +4180,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             generator_transition_cost=generator_transition_cost,
             generator_unit_commitment=unit_commitment,
             zone_membership_binary_count=self.zone_membership_binary_count,
-            solver_status=problem.status,
+            solver_status=self.solver_status,
         )
         annotate_fit_range_warnings(
             self.sol,
@@ -4136,6 +4231,16 @@ class FixedPathSpatiallyAveragedSpeedPowerOptimizer(
     weather_sampling_mode: str = "spatial_average"
     spatial_average_sample_count: int = 10
     optimizer_id: str = FIPSPO_SA
+
+
+@dataclass
+class FixedPathSequentialSpatiallyAveragedSpeedPowerOptimizer(
+    FixedPathSpatiallyAveragedSpeedPowerOptimizer
+):
+    """Minimize propulsion energy, then operating cost at the fixed speed profile."""
+
+    optimizer_id: str = FIPSPO_SEQ_SA
+    sequential_speed_power: ClassVar[bool] = True
 
 
 @dataclass
