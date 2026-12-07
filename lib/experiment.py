@@ -387,6 +387,44 @@ def save_solution_record(
     return row
 
 
+def write_fit_range_report(
+    ctx: RunContext,
+    summary_rows: Iterable[dict[str, Any]],
+    comparisons_by_key: dict[str, dict[str, Any]] | None = None,
+) -> Path:
+    path = ctx.run_dir / "fit_range_report.csv"
+    prior_rows = {}
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                prior_rows.setdefault(row["key"], []).append(row)
+
+    comparisons_by_key = comparisons_by_key or {}
+    columns = (
+        "key", "optimizer", "metric", "unit", "non_port_min", "non_port_max",
+        "fit_min", "fit_max", "status", "sample_count", "below_count", "above_count",
+    )
+    temp_path = path.with_suffix(".csv.tmp")
+    with temp_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for summary in summary_rows:
+            key = summary["key"]
+            identity = {"key": key, "optimizer": summary["label"]}
+            if key in comparisons_by_key:
+                comparisons = comparisons_by_key[key]
+                if not comparisons:
+                    writer.writerow({**identity, "status": "no_solution"})
+                for metric, comparison in comparisons.items():
+                    writer.writerow({**identity, "metric": metric, **comparison})
+            elif key in prior_rows:
+                writer.writerows(prior_rows[key])
+            else:
+                writer.writerow({**identity, "status": "not_recorded"})
+    temp_path.replace(path)
+    return path
+
+
 def write_run_summary_files(ctx: RunContext, rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     rows = _attach_run_summary_fields(ctx, rows)
     _write_summary_csv(ctx.run_dir / "summary.csv", rows)

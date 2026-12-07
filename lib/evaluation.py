@@ -2017,6 +2017,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
         pre_redispatch_ems_validation_warnings={},
         pre_redispatch_ems_validation_errors={},
         fit_range_warnings=getattr(sol, "fit_range_warnings", {}) or {},
+        fit_range_comparisons=getattr(sol, "fit_range_comparisons", {}) or {},
         optimizer_estimated_cost=optimizer_estimated_cost,
         evaluation_delta_cost=evaluation_delta_cost,
         optimizer_propulsion_energy_mwh=(

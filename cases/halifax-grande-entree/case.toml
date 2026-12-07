@@ -15,8 +15,8 @@ ordered_sets = true
 scope = "case"
 
 [fit_range]
-fit_all_operating_range = true
-lower_speed_factor = 0.90
+fit_all_operating_range = false
+lower_speed_factor = 0.75
 upper_speed_factor = 1.15
 lower_res_factor = 0.7
 upper_res_factor = 1.2

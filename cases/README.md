@@ -187,6 +187,20 @@ Each run writes to `results/runs/<timestamp>_<name>/` with input snapshots,
 plots, solution pickles, `summary.csv`, `summary.json`, `manifest.json`, and
 `console.log`.
 
+`fit_range_report.csv` lists the non-port minimum and maximum, fit bounds,
+and comparison status for each optimizer's reported solution. It includes
+ground speed for the wind fit, through-water speed for the calm-water fit,
+and advance speed, resistance per propeller, and total shaft power for the
+propulsion fit. The report uses finite samples in intervals with a sailing
+fraction above 1%, excludes zero-duration segments, and applies the fit
+warnings' absolute tolerance of `1e-6` in each quantity's units.
+
+The optimizer rows use the solver values. FiPSPo-TI uses the selected
+iteration. SPaCS and Greedy use their evaluated values and the same case's
+1D wind fit as a speed reference. A failed solve without solution values
+has status `no_solution`. A resumed result from before this report was
+available has status `not_recorded`.
+
 Use `relaxation_slack/summary.csv` to find the worst signed slack in native
 units and the worst relative slack for each relaxed equality. Each worst sample
 is selected independently by magnitude and includes its solve and location.

@@ -36,6 +36,7 @@ from lib.optimizers import (
     ShortestPath,
     ShortestPathConstantSpeedController,
     SavedPath,
+    compare_fit_ranges,
 )
 from lib.greedy import GreedyEnergyDispatchController
 from lib.optimizer_names import (
@@ -72,6 +73,7 @@ from lib.experiment import (
     save_solution_record,
     solution_solver_status,
     update_manifest,
+    write_fit_range_report,
     write_run_summary_files,
 )
 from lib.paths import RESULTS
@@ -1223,6 +1225,10 @@ if __name__ == "__main__":
             len(summary_rows),
         )
 
+    fit_range_report_path = write_fit_range_report(run_context, summary_rows)
+    update_manifest(run_context, {"fit_range_report_csv": fit_range_report_path.name})
+    log.progress("[RUN] Fit range report: %s", fit_range_report_path)
+
     def should_run_optimizer(optimizer_name):
         return selected_optimizer is None or selected_optimizer == optimizer_name
 
@@ -1231,6 +1237,7 @@ if __name__ == "__main__":
 
     def save_evaluated_solutions(*records):
         new_rows = []
+        comparisons_by_key = {}
         for record in records:
             if len(record) == 3:
                 key, label, sol = record
@@ -1261,8 +1268,10 @@ if __name__ == "__main__":
             summary_rows.append(row)
             completed_solution_keys.add(key)
             new_rows.append(row)
+            comparisons_by_key[key] = getattr(sol, "fit_range_comparisons", {}) or {}
 
         if new_rows:
+            write_fit_range_report(run_context, summary_rows, comparisons_by_key)
             write_run_summary_files(run_context, summary_rows)
             artifact = "pickle(s)" if save_solutions else "summary row(s)"
             log.progress(
@@ -1718,7 +1727,7 @@ if __name__ == "__main__":
     sail_time = float(np.sum(interval_sail_fraction[states.timesteps_completed:] * timestep_dt_h))
     ref_speed = (path.sol.total_distance/sail_time)*1000/3600
 
-    def evaluate_solution(runner, label, verbose=solver_verbose):
+    def evaluate_solution(runner, label, verbose=solver_verbose, *, report_baseline=False):
         log.progress("[RUN] Starting %s evaluation", label)
         result = compute_non_convex_cost_all_timesteps_nc_interpolated(
             runner,
@@ -1727,6 +1736,10 @@ if __name__ == "__main__":
             prefer_cheaper_generators=prefer_cheaper_generators,
         )
         sol = result[1]
+        if report_baseline:
+            sol.fit_range_comparisons, _ = compare_fit_ranges(
+                sol, propulsion_model, wind_model_1D, ship,
+            )
         log.verbose(
             "%s evaluated: first_stage=%s, validity=%s, cost=%s $",
             label,
@@ -1808,6 +1821,7 @@ if __name__ == "__main__":
             _, spacs_eval_sol, _, _ = evaluate_solution(
                 path_spacs,
                 path_log_label(candidate, spacs_label),
+                report_baseline=True,
             )
             save_evaluated_solutions(
                 path_record(candidate, SPACS, spacs_label, spacs_eval_sol),
@@ -1852,6 +1866,7 @@ if __name__ == "__main__":
             _, greedy_eval_sol, _, _ = evaluate_solution(
                 greedy,
                 path_log_label(candidate, greedy_label),
+                report_baseline=True,
             )
             save_evaluated_solutions(
                 path_record(candidate, GREEDY, greedy_label, greedy_eval_sol),

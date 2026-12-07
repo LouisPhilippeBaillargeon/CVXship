@@ -208,37 +208,43 @@ def _broadcast_sailing_mask(sol, values: np.ndarray) -> np.ndarray:
         return np.ones(values.shape, dtype=bool)
 
     shape = (sail.size,) + (1,) * (values.ndim - 1)
-    return np.broadcast_to((sail > 0.01).reshape(shape), values.shape)
+    mask = np.broadcast_to((sail > 0.01).reshape(shape), values.shape)
+    segment_dt_h = getattr(sol, "segment_dt_h", None)
+    if segment_dt_h is not None and np.shape(segment_dt_h) == values.shape:
+        mask = mask & (np.asarray(segment_dt_h) > 0.0)
+    return mask
 
 
-def _range_violation_record(
-    sol,
-    values,
-    lower: float,
-    upper: float,
-    *,
-    key: str,
-    message: str,
-    lower_parameter: Optional[str] = None,
-    upper_parameter: Optional[str] = None,
-    tol: float = 1e-6,
-):
+def _fit_range_comparison(sol, values, lower, upper, tol=1e-6):
     arr = np.asarray(values, dtype=float)
-    mask = np.isfinite(arr) & _broadcast_sailing_mask(sol, arr)
-    if not np.any(mask):
-        return None
+    samples = arr[np.isfinite(arr) & _broadcast_sailing_mask(sol, arr)]
+    below_count = int(np.count_nonzero(float(lower) - samples > tol))
+    above_count = int(np.count_nonzero(samples - float(upper) > tol))
+    if samples.size == 0:
+        status = "no_sailing_samples"
+    elif below_count and above_count:
+        status = "below_and_above_range"
+    elif below_count:
+        status = "below_range"
+    elif above_count:
+        status = "above_range"
+    else:
+        status = "within_range"
+    return {
+        "non_port_min": float(samples.min()) if samples.size else None,
+        "non_port_max": float(samples.max()) if samples.size else None,
+        "fit_min": float(lower),
+        "fit_max": float(upper),
+        "sample_count": int(samples.size),
+        "below_count": below_count,
+        "above_count": above_count,
+        "status": status,
+    }
 
-    lower_violation = float(lower) - arr
-    upper_violation = arr - float(upper)
-    violation = np.maximum(lower_violation, upper_violation)
-    lower_bad = mask & (lower_violation > tol)
-    upper_bad = mask & (upper_violation > tol)
-    bad = lower_bad | upper_bad
-    if not np.any(bad):
-        return None
 
-    lower_count = int(np.sum(lower_bad))
-    upper_count = int(np.sum(upper_bad))
+def _fit_range_warning(comparison, message, lower_parameter, upper_parameter):
+    lower_count = comparison["below_count"]
+    upper_count = comparison["above_count"]
     if lower_count and upper_count:
         bound_side = "lower_and_upper"
     elif lower_count:
@@ -252,15 +258,18 @@ def _range_violation_record(
     if upper_count and upper_parameter:
         recommendations.append(f"increase [fit_range].{upper_parameter}")
 
-    return key, {
+    return {
         "message": message,
-        "count": int(np.sum(bad)),
-        "max_amount": float(np.nanmax(violation[bad])),
+        "count": lower_count + upper_count,
+        "max_amount": max(
+            comparison["fit_min"] - comparison["non_port_min"],
+            comparison["non_port_max"] - comparison["fit_max"],
+        ),
         "bound_side": bound_side,
         "lower_count": lower_count,
         "upper_count": upper_count,
-        "lower_bound": float(lower),
-        "upper_bound": float(upper),
+        "lower_bound": comparison["fit_min"],
+        "upper_bound": comparison["fit_max"],
         "recommendation": " and ".join(recommendations),
     }
 
@@ -280,6 +289,70 @@ def _wind_fit_speed_bounds(wind_model, ship):
     return float(fit_range.min_speed), float(fit_range.max_speed)
 
 
+def compare_fit_ranges(sol, propulsion_model=None, wind_model=None, ship=None):
+    """Compare sailing extrema and retain warnings for extrapolated model inputs."""
+    comparisons = {}
+    warnings = {}
+
+    def add(
+        metric, unit, values, lower, upper, *,
+        message=None, lower_parameter=None, upper_parameter=None,
+    ):
+        comparison = _fit_range_comparison(sol, values, lower, upper)
+        comparisons[metric] = {"unit": unit, **comparison}
+        if message and (comparison["below_count"] or comparison["above_count"]):
+            warnings[f"{metric}_outside_fit_range"] = _fit_range_warning(
+                comparison, message, lower_parameter, upper_parameter,
+            )
+
+    if propulsion_model is not None and ship is not None:
+        fit_range = getattr(propulsion_model, "fit_range", None)
+        full_range = getattr(fit_range, "fit_all_operating_range", False)
+        advance_speed = (
+            np.asarray(sol.speed_rel_water_mag, dtype=float)
+            * (1.0 - float(ship.propulsion.wake_fraction))
+        )
+        add(
+            "propulsion_advance_speed", "m/s", advance_speed,
+            propulsion_model.min_ua, propulsion_model.max_ua,
+            message="Optimizer advance speed is outside the propulsion power-fit range.",
+            lower_parameter=None if full_range else "lower_speed_factor",
+            upper_parameter=None if full_range else "upper_speed_factor",
+        )
+        res_per_prop = (
+            np.asarray(sol.total_resistance, dtype=float)
+            / float(ship.propulsion.nb_propellers)
+        )
+        add(
+            "propulsion_resistance", "MN per propeller", res_per_prop,
+            propulsion_model.min_thrust, propulsion_model.max_thrust,
+            message="Optimizer resistance per propeller is outside the propulsion power-fit range.",
+            lower_parameter=None if full_range else "lower_res_factor",
+            upper_parameter=None if full_range else "upper_res_factor",
+        )
+        if getattr(fit_range, "min_prop_power", None) is not None:
+            add(
+                "calm_water_speed", "m/s", sol.speed_rel_water_mag,
+                fit_range.min_speed, fit_range.max_speed,
+            )
+            add(
+                "propulsion_power", "MW", sol.prop_power,
+                fit_range.min_prop_power, fit_range.max_prop_power,
+            )
+
+    if wind_model is not None and ship is not None:
+        bounds = _wind_fit_speed_bounds(wind_model, ship)
+        if bounds is not None:
+            full_range = getattr(getattr(wind_model, "fit_range", None), "fit_all_operating_range", False)
+            add(
+                "wind_speed", "m/s", sol.speed_mag, *bounds,
+                message="Optimizer ship speed is outside the wind model fit range.",
+                lower_parameter=None if full_range else "lower_speed_factor",
+                upper_parameter=None if full_range else "upper_speed_factor",
+            )
+    return comparisons, warnings
+
+
 def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, ship=None):
     if sol is None:
         return sol
@@ -289,66 +362,14 @@ def annotate_fit_range_warnings(sol, propulsion_model=None, wind_model=None, shi
         "propulsion_resistance_outside_fit_range",
         "wind_speed_outside_fit_range",
     }
-    warnings = {
+    comparisons, warnings = compare_fit_ranges(sol, propulsion_model, wind_model, ship)
+    sol.fit_range_comparisons = comparisons
+    sol.fit_range_warnings = {
         k: v
         for k, v in (getattr(sol, "fit_range_warnings", {}) or {}).items()
         if k not in known_keys
     }
-
-    if propulsion_model is not None and ship is not None:
-        full_range = getattr(getattr(propulsion_model, "fit_range", None), "fit_all_operating_range", False)
-        advance_speed = (
-            np.asarray(sol.speed_rel_water_mag, dtype=float)
-            * (1.0 - float(ship.propulsion.wake_fraction))
-        )
-        rec = _range_violation_record(
-            sol,
-            advance_speed,
-            float(propulsion_model.min_ua),
-            float(propulsion_model.max_ua),
-            key="propulsion_advance_speed_outside_fit_range",
-            message="Optimizer advance speed is outside the propulsion power-fit range.",
-            lower_parameter=None if full_range else "lower_speed_factor",
-            upper_parameter=None if full_range else "upper_speed_factor",
-        )
-        if rec is not None:
-            warnings[rec[0]] = rec[1]
-
-        res_per_prop = (
-            np.asarray(sol.total_resistance, dtype=float)
-            / float(ship.propulsion.nb_propellers)
-        )
-        rec = _range_violation_record(
-            sol,
-            res_per_prop,
-            float(propulsion_model.min_thrust),
-            float(propulsion_model.max_thrust),
-            key="propulsion_resistance_outside_fit_range",
-            message="Optimizer resistance per propeller is outside the propulsion power-fit range.",
-            lower_parameter=None if full_range else "lower_res_factor",
-            upper_parameter=None if full_range else "upper_res_factor",
-        )
-        if rec is not None:
-            warnings[rec[0]] = rec[1]
-
-    if wind_model is not None and ship is not None:
-        bounds = _wind_fit_speed_bounds(wind_model, ship)
-        if bounds is not None:
-            full_range = getattr(getattr(wind_model, "fit_range", None), "fit_all_operating_range", False)
-            rec = _range_violation_record(
-                sol,
-                sol.speed_mag,
-                bounds[0],
-                bounds[1],
-                key="wind_speed_outside_fit_range",
-                message="Optimizer ship speed is outside the wind model fit range.",
-                lower_parameter=None if full_range else "lower_speed_factor",
-                upper_parameter=None if full_range else "upper_speed_factor",
-            )
-            if rec is not None:
-                warnings[rec[0]] = rec[1]
-
-    sol.fit_range_warnings = warnings
+    sol.fit_range_warnings.update(warnings)
     return sol
 
 
@@ -467,6 +488,7 @@ class Solution:
     optimizer_estimated_cost: Optional[float] = None
     evaluation_delta_cost : Optional[float] = None
     optimizer_propulsion_energy_mwh: Optional[float] = None
+    fit_range_comparisons : Dict = field(default_factory=dict)
 
     @property
     def propulsion_energy_mwh(self) -> Optional[float]:
@@ -3263,7 +3285,6 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         norm_adv_speed = cp.Variable(T_future, nonneg=True)
 
         constraints += [prop_power <= self.ship.propulsion.max_pow * self.ship.propulsion.nb_propellers]
-
         constraints += [advance_speed == speed_rel_water_mag * (1 - self.ship.propulsion.wake_fraction)]
         constraints += [norm_adv_speed == advance_speed / self.propulsion_model.max_ua]
         constraints += [res_per_prop == total_resistance / self.ship.propulsion.nb_propellers]
@@ -4021,7 +4042,6 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         norm_adv_speed = cp.Variable(T_future, nonneg=True)
 
         constraints += [prop_power <= self.ship.propulsion.max_pow * self.ship.propulsion.nb_propellers]
-
         constraints += [advance_speed == speed_rel_water_mag * (1 - self.ship.propulsion.wake_fraction)]
         constraints += [norm_adv_speed == advance_speed / self.propulsion_model.max_ua]
         constraints += [res_per_prop == total_resistance / self.ship.propulsion.nb_propellers]
