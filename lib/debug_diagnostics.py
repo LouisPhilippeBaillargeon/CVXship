@@ -75,11 +75,11 @@ def clear_debug_reports() -> None:
 
 def print_debug_report() -> None:
     if not _REPORTS:
-        log.debug("=== Optimizer debug diagnostics ===")
+        log.debug("=== Optimizer reconstruction and approximation diagnostics ===")
         log.debug("No debug diagnostics were recorded.")
         return
 
-    log.debug("=== Optimizer debug diagnostics ===")
+    log.debug("=== Optimizer reconstruction and approximation diagnostics ===")
     for report in _REPORTS:
         log.debug("[%s]", report.optimizer)
         if report.notes:
@@ -354,7 +354,7 @@ def _eval_exact_and_fit(report: OptimizerDebugReport, runner, eval_samples: Dict
     return out
 
 
-def _record_power_slacks(report: OptimizerDebugReport, runner, ctx: Dict[str, Any]) -> None:
+def _record_power_reconstructions(report: OptimizerDebugReport, runner, ctx: Dict[str, Any]) -> None:
     total_resistance = _as_2d_time(ctx["total_resistance"])
     rel_speed = _as_2d_time(ctx["speed_rel_water_mag"])
     prop_power = _as_2d_time(ctx["prop_power"])
@@ -364,7 +364,7 @@ def _record_power_slacks(report: OptimizerDebugReport, runner, ctx: Dict[str, An
             if not sail[t, h]:
                 continue
             fit = _propulsion_fit(runner.propulsion_model, runner.ship, total_resistance[t, h], rel_speed[t, h])
-            report.add("slack.prop_power_minus_fit", prop_power[t, h] - fit)
+            report.add("reconstruction.prop_power_minus_fit", prop_power[t, h] - fit)
 
     if "generation_power" in ctx and "gen_costs" in ctx:
         gp = _value(ctx["generation_power"])
@@ -377,16 +377,16 @@ def _record_power_slacks(report: OptimizerDebugReport, runner, ctx: Dict[str, An
                 for h in range(gp.shape[2]):
                     gen_on_t = gen_on[:, t] if gen_on.ndim == 2 else gen_on[:, t, h]
                     fit = _gen_cost_fit(runner.generator_models, runner.itinerary.fuel_price, gp[:, t, h], gen_on_t)
-                    report.add("slack.gen_costs_minus_fit", gc[:, t, h] - fit)
+                    report.add("reconstruction.gen_costs_minus_fit", gc[:, t, h] - fit)
         elif gp.ndim == 2:
             for t in range(gp.shape[1]):
                 if not np.asarray(runner.sol.interval_sail_fraction, dtype=float).reshape(-1)[t] > 0.01:
                     continue
                 fit = _gen_cost_fit(runner.generator_models, runner.itinerary.fuel_price, gp[:, t], gen_on[:, t])
-                report.add("slack.gen_costs_minus_fit", gc[:, t] - fit)
+                report.add("reconstruction.gen_costs_minus_fit", gc[:, t] - fit)
 
 
-def _record_common_slacks(report: OptimizerDebugReport, ctx: Dict[str, Any]) -> None:
+def _record_common_reconstructions(report: OptimizerDebugReport, ctx: Dict[str, Any]) -> None:
     sol = ctx.get("sol")
     if "ship_speed_vec" in ctx and "speed_mag" in ctx:
         speed_mag = _as_2d_time(ctx["speed_mag"])
@@ -395,9 +395,9 @@ def _record_common_slacks(report: OptimizerDebugReport, ctx: Dict[str, Any]) -> 
             norm = np.linalg.norm(np.moveaxis(ship_vec, 1, -1), axis=-1)
             if sol is not None:
                 mask = _sail_mask(sol, speed_mag.shape[1])
-                report.add("slack.speed_mag_minus_norm", (speed_mag - norm)[mask])
+                report.add("reconstruction.speed_mag_minus_norm", (speed_mag - norm)[mask])
             else:
-                report.add("slack.speed_mag_minus_norm", speed_mag - norm)
+                report.add("reconstruction.speed_mag_minus_norm", speed_mag - norm)
 
     if "rel_speed_vec" in ctx and "speed_rel_water_mag" in ctx:
         rel_mag = _as_2d_time(ctx["speed_rel_water_mag"])
@@ -407,24 +407,24 @@ def _record_common_slacks(report: OptimizerDebugReport, ctx: Dict[str, Any]) -> 
             if norm.shape == rel_mag.shape:
                 if sol is not None:
                     mask = _sail_mask(sol, rel_mag.shape[1])
-                    report.add("slack.rel_speed_mag_minus_norm", (rel_mag - norm)[mask])
+                    report.add("reconstruction.rel_speed_mag_minus_norm", (rel_mag - norm)[mask])
                 else:
-                    report.add("slack.rel_speed_mag_minus_norm", rel_mag - norm)
+                    report.add("reconstruction.rel_speed_mag_minus_norm", rel_mag - norm)
             elif norm.ndim == 2 and rel_mag.shape[1] == 1:
                 diff = rel_mag[:, 0] - np.mean(norm, axis=1)
                 if sol is not None:
-                    report.add("slack.rel_speed_mag_minus_avg_split_norm", diff[np.asarray(sol.interval_sail_fraction, dtype=float).reshape(-1) > 0.01])
+                    report.add("reconstruction.rel_speed_mag_minus_avg_split_norm", diff[np.asarray(sol.interval_sail_fraction, dtype=float).reshape(-1) > 0.01])
                 else:
-                    report.add("slack.rel_speed_mag_minus_avg_split_norm", diff)
+                    report.add("reconstruction.rel_speed_mag_minus_avg_split_norm", diff)
 
     total = _as_2d_time(ctx["total_resistance"])
     wind = _as_2d_time(ctx["wind_resistance"])
     calm = _as_2d_time(ctx["calm_water_resistance"])
     diff = total - (wind + calm)
     if sol is not None:
-        report.add("slack.total_resistance_minus_components", diff[_sail_mask(sol, total.shape[1])])
+        report.add("reconstruction.total_resistance_minus_components", diff[_sail_mask(sol, total.shape[1])])
     else:
-        report.add("slack.total_resistance_minus_components", diff)
+        report.add("reconstruction.total_resistance_minus_components", diff)
 
 
 def record_optimizer_debug(optimizer_name: str, runner, ctx: Dict[str, Any]) -> None:
@@ -435,8 +435,8 @@ def record_optimizer_debug(optimizer_name: str, runner, ctx: Dict[str, Any]) -> 
     sail_count = int(np.sum(np.asarray(runner.sol.interval_sail_fraction, dtype=float).reshape(-1) > 0.01))
     report.note(f"metrics below exclude non-sailing intervals; sailing intervals={sail_count}")
 
-    _record_common_slacks(report, ctx)
-    _record_power_slacks(report, runner, ctx)
+    _record_common_reconstructions(report, ctx)
+    _record_power_reconstructions(report, runner, ctx)
 
     raw_mode = ctx["mode"]
     try:
@@ -465,13 +465,13 @@ def _record_resistance_comparison(
     exact_opt: float,
     eval_values: Optional[Dict[str, float]],
 ) -> None:
-    report.add(f"slack.{prefix}_op_minus_fit_optimizer", op_value - fit_opt)
-    report.add(f"compare.{prefix}_fit_optimizer_minus_exact_optimizer", fit_opt - exact_opt)
+    report.add(f"reconstruction.{prefix}_op_minus_fit_optimizer", op_value - fit_opt)
+    report.add(f"approximation.{prefix}_fit_minus_nonlinear_at_optimizer_inputs", fit_opt - exact_opt)
     report.add(f"compare.{prefix}_op_minus_exact_optimizer", op_value - exact_opt)
     if eval_values is not None:
         report.add(f"compare.{prefix}_op_minus_exact_evaluator", op_value - eval_values[f"{prefix}_exact"])
         report.add(f"compare.{prefix}_exact_optimizer_minus_exact_evaluator", exact_opt - eval_values[f"{prefix}_exact"])
-        report.add(f"compare.{prefix}_fit_evaluator_weather_speed_minus_exact_evaluator", eval_values[f"{prefix}_fit"] - eval_values[f"{prefix}_exact"])
+        report.add(f"approximation.{prefix}_refit_minus_nonlinear_at_evaluator_inputs", eval_values[f"{prefix}_fit"] - eval_values[f"{prefix}_exact"])
         report.add(f"compare.{prefix}_op_minus_fit_evaluator_weather_speed", op_value - eval_values[f"{prefix}_fit"])
 
 
@@ -515,7 +515,7 @@ def _record_jopspo_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], 
     timestep_dt_h = np.asarray(getattr(runner.sol, "timestep_dt_h", np.ones_like(sail)), dtype=float).reshape(-1)
     if "ship_speed_split_vec" in ctx:
         ship_split = np.moveaxis(_value(ctx["ship_speed_split_vec"]), 1, -1)
-        report.add("slack.speed_mag_minus_avg_split_norm", (_value(ctx["speed_mag"]) - np.mean(np.linalg.norm(ship_split, axis=-1), axis=1))[sail])
+        report.add("reconstruction.speed_mag_minus_avg_split_norm", (_value(ctx["speed_mag"]) - np.mean(np.linalg.norm(ship_split, axis=-1), axis=1))[sail])
     if "leg_distance" in ctx:
         leg_distance = _value(ctx["leg_distance"])
         leg_speed = np.zeros(leg_distance.shape[0], dtype=float)
@@ -526,10 +526,10 @@ def _record_jopspo_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], 
             * 1000.0
             / 3600.0
         )
-        report.add("slack.speed_mag_minus_leg_speed", (_value(ctx["speed_mag"]) - leg_speed)[sail])
+        report.add("reconstruction.speed_mag_minus_leg_speed", (_value(ctx["speed_mag"]) - leg_speed)[sail])
     if "rel_speed_split_vec" in ctx:
         rel_split = np.moveaxis(_value(ctx["rel_speed_split_vec"]), 1, -1)
-        report.add("slack.rel_speed_mag_minus_avg_split_norm", (speed_rel_mag - np.mean(np.linalg.norm(rel_split, axis=-1), axis=1))[sail])
+        report.add("reconstruction.rel_speed_mag_minus_avg_split_norm", (speed_rel_mag - np.mean(np.linalg.norm(rel_split, axis=-1), axis=1))[sail])
     if "water_leg_distance" in ctx:
         water_leg_distance = _value(ctx["water_leg_distance"])
         water_leg_speed = np.zeros(water_leg_distance.shape[0], dtype=float)
@@ -540,7 +540,7 @@ def _record_jopspo_c(report: OptimizerDebugReport, runner, ctx: Dict[str, Any], 
             * 1000.0
             / 3600.0
         )
-        report.add("slack.rel_speed_mag_minus_water_leg_speed", (speed_rel_mag - water_leg_speed)[sail])
+        report.add("reconstruction.rel_speed_mag_minus_water_leg_speed", (speed_rel_mag - water_leg_speed)[sail])
     wind_coeffs = np.asarray(ctx["wind_model_future"], dtype=float)
     use_transition_wind_model = bool(ctx.get("use_transition_wind_model", True))
     wind_nd = ctx.get("wind_model_nd_future")
@@ -599,8 +599,8 @@ def _record_fipspo_st(report: OptimizerDebugReport, runner, ctx: Dict[str, Any],
     rel_vec = np.moveaxis(_value(ctx["rel_speed_split_vec"]), 1, -1)
     ship_split = np.asarray(ctx["ship_speed_split_value"], dtype=float)
     sail = np.asarray(runner.sol.interval_sail_fraction, dtype=float).reshape(-1) > 0.01
-    report.add("slack.speed_mag_minus_avg_split_norm", (speed - np.mean(np.linalg.norm(ship_split, axis=-1), axis=1))[sail])
-    report.add("slack.rel_speed_mag_minus_avg_split_norm", (rel_speed - np.mean(np.linalg.norm(rel_vec, axis=-1), axis=1))[sail])
+    report.add("reconstruction.speed_mag_minus_avg_split_norm", (speed - np.mean(np.linalg.norm(ship_split, axis=-1), axis=1))[sail])
+    report.add("reconstruction.rel_speed_mag_minus_avg_split_norm", (rel_speed - np.mean(np.linalg.norm(rel_vec, axis=-1), axis=1))[sail])
     wind_coeffs = np.asarray(ctx["wind_model_future"], dtype=float)
     path_set_ids = np.asarray(runner.path_set_ids, dtype=int)
     sampled_wind_path = getattr(runner, "sampled_wind_path", None)
@@ -650,8 +650,8 @@ def _record_fipspo_ti(report: OptimizerDebugReport, runner, ctx: Dict[str, Any],
     speed_vec = np.stack([_value(ctx["ship_speed_x"]), _value(ctx["ship_speed_y"])], axis=1)
     rel_vec = np.stack([_value(ctx["speed_rel_water_x"]), _value(ctx["speed_rel_water_y"])], axis=1)
     sail = np.asarray(runner.sol.interval_sail_fraction, dtype=float).reshape(-1) > 0.01
-    report.add("slack.speed_mag_minus_norm", (speed - np.linalg.norm(speed_vec, axis=1))[sail])
-    report.add("slack.rel_speed_mag_minus_norm", (rel_speed - np.linalg.norm(rel_vec, axis=1))[sail])
+    report.add("reconstruction.speed_mag_minus_norm", (speed - np.linalg.norm(speed_vec, axis=1))[sail])
+    report.add("reconstruction.rel_speed_mag_minus_norm", (rel_speed - np.linalg.norm(rel_vec, axis=1))[sail])
     wind_coeffs = np.asarray(ctx["wind_model_future"], dtype=float)
 
     sampled_wind = getattr(runner, "sampled_wind", None)

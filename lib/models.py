@@ -1826,6 +1826,7 @@ class WindModelTransition1D(WindModel1D):
 @dataclass
 class WindModelPathAligned2D(BaseWindModel):
     heading_half_angle_deg: float = 45.0
+    min_linear_speed_coefficient_mn: float = 1e-3
 
     def _sector_linear_constraints(self, course_angle: float):
         u = np.array([np.cos(course_angle), np.sin(course_angle)])
@@ -1910,7 +1911,7 @@ class WindModelPathAligned2D(BaseWindModel):
         param_vy_4 = cp.Variable()
 
         constraints = [
-            param_vs >= eps,
+            param_vs >= self.min_linear_speed_coefficient_mn,
             param_vs_2 >= eps,
             param_vs_3 >= eps,
             param_vs_4 >= eps,

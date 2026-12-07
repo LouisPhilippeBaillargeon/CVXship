@@ -332,8 +332,8 @@ def test_best_solution_plot_artifacts_match_optimize_layout(tmp_path, monkeypatc
     )
 
     assert [call["subfolder"] for call in calls] == [
-        f"relaxation_quality/{FIPSPO_TI}",
-        f"relaxation_quality/{FIPSPO_SA}",
+        f"optimizer_vs_evaluated_variables/{FIPSPO_TI}",
+        f"optimizer_vs_evaluated_variables/{FIPSPO_SA}",
         "all_sol_compared",
     ]
     assert calls[0]["show"] is False

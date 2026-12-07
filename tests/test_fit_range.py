@@ -2,11 +2,13 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import cvxpy as cp
 import numpy as np
 import pytest
 
+from lib import models
 from lib.load_params import load_ship
-from lib.models import FitRange, PropulsionModel
+from lib.models import FitRange, PropulsionModel, WindModelPathAligned2D
 
 
 def _ship(max_speed=10.0, min_pow=0.0, max_pow=20.0, nb_propellers=1):
@@ -18,6 +20,17 @@ def _ship(max_speed=10.0, min_pow=0.0, max_pow=20.0, nb_propellers=1):
             nb_propellers=nb_propellers,
         ),
     )
+
+
+@pytest.mark.parametrize(("options", "floor"), [({}, 1e-3), ({"min_linear_speed_coefficient_mn": 2e-3}, 2e-3)])
+def test_path_aligned_wind_fit_enforces_linear_speed_coefficient_floor(monkeypatch, options, floor):
+    wind = WindModelPathAligned2D(_ship(), FitRange(1.0, 10.0, 0.0, 1.0, 0.0, 2.0), **options)
+    monkeypatch.setattr(wind, "compute_resistance", lambda *args: 0.0)
+    monkeypatch.setattr(models, "solve_with_logging", lambda problem, **kwargs: problem.solve(solver=cp.CLARABEL))
+
+    _, _, coefficients, *_ = wind.fit_convex_model(0.0, 0.0, 0.0, nb_speed_steps=12, nb_angle_steps=9)
+
+    assert coefficients[1] == pytest.approx(floor, abs=1e-5)
 
 
 @pytest.mark.parametrize("max_pow, expected_resistance", [(2.67, 0.953545), (10.0, 1.872454)])

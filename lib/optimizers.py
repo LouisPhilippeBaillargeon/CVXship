@@ -17,6 +17,7 @@ from lib.weather import Weather
 from lib.utils import classify_timesteps, dx_dy_km, compute_port_set_indices, point_in_sets, _compute_tight_big_M_set, _compute_min_set_timesteps, _compute_min_crossing_distance_per_set, build_constant_speed_path_reference, xy_from_path_distance, _ordered_set_corner_ids, _set_edges_from_corner_ids, ship_speed_limit_matrix, build_speed_limit_partitions
 from lib.weather_interpolation import build_path_segment_weather_inputs, interpolated_weather_at, query_time_for_segment, sample_weather_average
 from lib.debug_diagnostics import record_optimizer_debug
+from lib.relaxation_slack import RelaxationConstraints
 from lib.optimizer_names import (
     FIPSPO_SA,
     FIPSPO_SEQ_SA,
@@ -114,11 +115,14 @@ def _solve_fixed_path_problem(runner, problem, label, *, verbose, stage=None):
     return False
 
 
-def _solve_fixed_path_speed_stage(runner, constraints, prop_power, timestep_dt_h, label, *, verbose):
+def _solve_fixed_path_speed_stage(
+    runner, constraints, prop_power, timestep_dt_h, label, *, verbose, interval_sail_fraction,
+):
     problem = cp.Problem(cp.Minimize(timestep_dt_h @ prop_power), constraints)
     if not _solve_fixed_path_problem(runner, problem, label, verbose=verbose, stage="speed"):
         return False
 
+    constraints.report(runner, "speed", problem.status, interval_sail_fraction=interval_sail_fraction)
     runner.optimizer_propulsion_energy_mwh = float(problem.value)
     log.progress(
         "[RUN] %s fixed propulsion demand at %.3f MWh for dispatch",
@@ -999,7 +1003,7 @@ def _slot_timestep_matrix(
 
 
 def _add_generator_dispatch_constraints(
-    constraints: list,
+    constraints: RelaxationConstraints,
     ship: Ship,
     generator_models: List[GeneratorModel],
     horizon_slots: int,
@@ -1085,7 +1089,10 @@ def _add_generator_dispatch_constraints(
         + cp.multiply(c, gen_on_by_slot)
     ) * float(fuel_price)
 
-    constraints += [gen_costs >= gen_cost_expr]
+    constraints.add_relaxation(
+        "generator_cost", gen_costs >= gen_cost_expr,
+        axes=("generator", "slot"), slot_timestep_index=slot_timestep_index,
+    )
 
     return GeneratorDispatchData(
         nb_gen=nb_gen,
@@ -1373,7 +1380,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
         transition_overlap_tol_km=0.0,
         verbose=False,
     ):
-        constraints = []
+        constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
         _require_convex_ship_models(self, _JOPSPO_D_LABEL)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
@@ -1509,10 +1516,8 @@ class JointPathDiscreteSpeedPowerOptimizer:
                     step_distance[t, 1] == 0,
                 ]
 
-            constraints += [
-                step_distance[t, 0] >= cp.norm(q - ship_pos[t, :], 2),
-                step_distance[t, 1] >= cp.norm(ship_pos[t + 1, :] - q, 2),
-            ]
+            for leg, displacement in enumerate((q - ship_pos[t, :], ship_pos[t + 1, :] - q)):
+                constraints.append(step_distance[t, leg] >= cp.norm(displacement, 2))
 
             for z in range(self.map.nb_sets):
                 for j in range(4):
@@ -1641,12 +1646,14 @@ class JointPathDiscreteSpeedPowerOptimizer:
             ]
 
             for h in range(H):
-                constraints += [
+                constraints.add_relaxation(
+                    "ground_speed",
                     speed_mag[t, h] >= cp.norm(
                         cp.hstack([ship_speed_x[t, h], ship_speed_y[t, h]]),
                         2,
-                    )
-                ]
+                    ),
+                    timestep=t, leg=h,
+                )
 
         # ================================================ RELATIVE SPEEDS =============================================
         speed_rel_water_x = cp.Variable((T_future, H))
@@ -1672,12 +1679,14 @@ class JointPathDiscreteSpeedPowerOptimizer:
             ]
 
             for h in range(H):
-                constraints += [
+                constraints.add_relaxation(
+                    "through_water_speed",
                     speed_rel_water_mag[t, h] >= cp.norm(
                         cp.hstack([speed_rel_water_x[t, h], speed_rel_water_y[t, h]]),
                         2,
-                    )
-                ]
+                    ),
+                    timestep=t, leg=h,
+                )
 
         # ================================================= RESISTANCE =================================================
         wind_resistance = cp.Variable((T_future, H))
@@ -1715,9 +1724,9 @@ class JointPathDiscreteSpeedPowerOptimizer:
                                     >= b[k] - 1000 * (1 - active_set[z])
                                 ]
                         c = wind_model_future[z, t, :]
-
-
-                        constraints += [
+                        wind_inactive = 1 - active_set[z]
+                        constraints.add_relaxation(
+                            "wind_resistance",
                             wind_resistance[t, h] >=
                             c[0]
                             + c[1] * normalized_speed[t, h]
@@ -1730,18 +1739,21 @@ class JointPathDiscreteSpeedPowerOptimizer:
                             + c[8] * ship_speed_y[t, h] / self.ship.info.max_speed
                             + c[9] * cp.square(ship_speed_y[t, h] / self.ship.info.max_speed)
                             + c[10] * cp.power(ship_speed_y[t, h] / self.ship.info.max_speed, 4)
-                            - WIND_BIG_M* (1 - active_set[z])
-                        ]
+                            - WIND_BIG_M * wind_inactive,
+                            timestep=t, leg=h, inactive=wind_inactive, branch=f"zone {z}",
+                        )
 
 
-                    constraints += [
+                    constraints.add_relaxation(
+                        "calm_water_resistance",
                         calm_water_resistance[t, h] >=
                         self.calm_model.res_coeffs[0]
                         + self.calm_model.res_coeffs[1] * normalized_rel_speed[t, h]
                         + self.calm_model.res_coeffs[2] * cp.square(normalized_rel_speed[t, h])
                         + self.calm_model.res_coeffs[3] * cp.power(normalized_rel_speed[t, h], 3)
-                        + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t, h], 4)
-                    ]
+                        + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t, h], 4),
+                        timestep=t, leg=h,
+                    )
                 else:
                     constraints += [
                             wind_resistance[t, h] == 0,
@@ -1750,9 +1762,10 @@ class JointPathDiscreteSpeedPowerOptimizer:
                     ]
 
         constraints += [total_resistance >= 0]
-        constraints += [
-            total_resistance >= wind_resistance + calm_water_resistance
-        ]
+        constraints.add_relaxation(
+            "total_resistance", total_resistance >= wind_resistance + calm_water_resistance,
+            axes=("timestep", "leg"),
+        )
 
         # ================================================= PROPULSION =================================================
         res_per_prop = cp.Variable((T_future, H), nonneg=True)
@@ -1769,7 +1782,8 @@ class JointPathDiscreteSpeedPowerOptimizer:
         for t in range(T_future):
             for h in range(H):
                 if interval_sail[t]:
-                    constraints += [
+                    constraints.add_relaxation(
+                        "propulsion_power",
                         prop_power[t, h] >= self.ship.propulsion.nb_propellers * (
                             self.propulsion_model.power_coeffs[0]
                             + self.propulsion_model.power_coeffs[1] * res_per_prop[t, h] / self.propulsion_model.max_thrust
@@ -1778,8 +1792,9 @@ class JointPathDiscreteSpeedPowerOptimizer:
                             + self.propulsion_model.power_coeffs[4] * norm_adv_speed[t, h]
                             + self.propulsion_model.power_coeffs[5] * cp.square(norm_adv_speed[t, h])
                             + self.propulsion_model.power_coeffs[6] * cp.power(norm_adv_speed[t, h], 3)
-                        )
-                    ]
+                        ),
+                        timestep=t, leg=h,
+                    )
                     constraints += _propulsion_physical_feasibility_constraints(
                         self.propulsion_model,
                         advance_speed[t, h],
@@ -1903,6 +1918,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
 
         # ================================================= RESULTS ====================================================
         if _solver_succeeded(problem, _JOPSPO_D_LABEL):
+            constraints.report(self, "joint", problem.status, interval_sail_fraction=interval_sail_fraction)
 
             gen_on_out = _value_array(generator_dispatch.gen_on)
             gen_startup_out = _value_array(generator_dispatch.startup)
@@ -2060,7 +2076,7 @@ class JointPathContinuousSpeedPowerOptimizer:
         transition_overlap_tol_km=0.0,
         verbose=False,
     ):
-        constraints = []
+        constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
         _require_convex_ship_models(self, _JOPSPO_C_LABEL)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
@@ -2210,10 +2226,13 @@ class JointPathContinuousSpeedPowerOptimizer:
                     leg_distance[t, 1] == 0,
                 ]
 
-            constraints += [
-                leg_distance[t, 0] >= cp.norm(q - ship_pos[t, :], 2),
-                leg_distance[t, 1] >= cp.norm(ship_pos[t + 1, :] - q, 2),
-            ]
+            for leg, displacement in enumerate((q - ship_pos[t, :], ship_pos[t + 1, :] - q)):
+                constraints.add_relaxation(
+                    "ground_leg_distance",
+                    leg_distance[t, leg] >= cp.norm(displacement, 2),
+                    timestep=t,
+                    leg=leg,
+                )
 
             for z in range(self.map.nb_sets):
                 for j in range(4):
@@ -2366,21 +2385,18 @@ class JointPathContinuousSpeedPowerOptimizer:
             current_end_x = set_selection[t + 1, :] @ current_x_future[:, t]
             current_end_y = set_selection[t + 1, :] @ current_y_future[:, t]
 
+            for leg, displacement, current_x, current_y in (
+                (0, q - ship_pos[t, :], current_start_x, current_start_y),
+                (1, ship_pos[t + 1, :] - q, current_end_x, current_end_y),
+            ):
+                current_km = current_scale_km * cp.hstack([current_x, current_y])
+                constraints.add_relaxation(
+                    "water_leg_distance",
+                    water_leg_distance[t, leg] >= cp.norm(displacement - current_km, 2),
+                    timestep=t,
+                    leg=leg,
+                )
             constraints += [
-                water_leg_distance[t, 0] >= cp.norm(
-                    cp.hstack([
-                        q[0] - ship_pos[t, 0] - current_scale_km * current_start_x,
-                        q[1] - ship_pos[t, 1] - current_scale_km * current_start_y,
-                    ]),
-                    2,
-                ),
-                water_leg_distance[t, 1] >= cp.norm(
-                    cp.hstack([
-                        ship_pos[t + 1, 0] - q[0] - current_scale_km * current_end_x,
-                        ship_pos[t + 1, 1] - q[1] - current_scale_km * current_end_y,
-                    ]),
-                    2,
-                ),
                 speed_rel_water_mag[t]
                 == cp.sum(water_leg_distance[t, :]) / timestep_dt_h[t] * 1000 / 3600,
             ]
@@ -2446,11 +2462,13 @@ class JointPathContinuousSpeedPowerOptimizer:
                     c = wind_model_future[z, t, :]
                     normal_expr_z = normal_wind_expr(c, t)
 
-                    constraints += [
+                    constraints.add_relaxation(
+                        "wind_resistance",
                         wind_resistance[t] >=
                         normal_expr_z
-                        - WIND_BIG_M * normal_inactive
-                    ]
+                        - WIND_BIG_M * normal_inactive,
+                        timestep=t, inactive=normal_inactive, branch=f"zone {z}",
+                    )
 
                     if use_transition_wind_model:
                         for z_next in range(self.map.nb_sets):
@@ -2468,24 +2486,28 @@ class JointPathContinuousSpeedPowerOptimizer:
                                 z_next,
                             )
                             cnd = wind_model_nd_future[z, z_next, t, :]
-                            constraints += [
+                            constraints.add_relaxation(
+                                "wind_resistance",
                                 wind_resistance[t] >=
                                 cnd[0]
                                 + cnd[1] * normalized_speed[t]
                                 + cnd[2] * cp.square(normalized_speed[t])
                                 + cnd[3] * cp.power(normalized_speed[t], 3)
                                 + cnd[4] * cp.power(normalized_speed[t], 4)
-                                - WIND_BIG_M * transition_inactive
-                            ]
+                                - WIND_BIG_M * transition_inactive,
+                                timestep=t, inactive=transition_inactive, branch=f"zones {z} -> {z_next}",
+                            )
 
-                constraints += [
+                constraints.add_relaxation(
+                    "calm_water_resistance",
                     calm_water_resistance[t] >=
                     self.calm_model.res_coeffs[0]
                     + self.calm_model.res_coeffs[1] * normalized_rel_speed[t]
                     + self.calm_model.res_coeffs[2] * cp.square(normalized_rel_speed[t])
                     + self.calm_model.res_coeffs[3] * cp.power(normalized_rel_speed[t], 3)
-                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4)
-                ]
+                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4),
+                    timestep=t,
+                )
             else:
                 constraints += [
                     wind_resistance[t] == 0,
@@ -2494,9 +2516,10 @@ class JointPathContinuousSpeedPowerOptimizer:
                 ]
 
         constraints += [total_resistance >= 0]
-        constraints += [
-            total_resistance >= wind_resistance + calm_water_resistance
-        ]
+        constraints.add_relaxation(
+            "total_resistance", total_resistance >= wind_resistance + calm_water_resistance,
+            axes=("timestep",),
+        )
 
         # ================================================= PROPULSION =================================================
         res_per_prop = cp.Variable(T_future, nonneg=True)
@@ -2512,7 +2535,8 @@ class JointPathContinuousSpeedPowerOptimizer:
 
         for t in range(T_future):
             if interval_sail[t]:
-                constraints += [
+                constraints.add_relaxation(
+                    "propulsion_power",
                     prop_power[t] >= self.ship.propulsion.nb_propellers * (
                         self.propulsion_model.power_coeffs[0]
                         + self.propulsion_model.power_coeffs[1] * res_per_prop[t] / self.propulsion_model.max_thrust
@@ -2521,8 +2545,9 @@ class JointPathContinuousSpeedPowerOptimizer:
                         + self.propulsion_model.power_coeffs[4] * norm_adv_speed[t]
                         + self.propulsion_model.power_coeffs[5] * cp.square(norm_adv_speed[t])
                         + self.propulsion_model.power_coeffs[6] * cp.power(norm_adv_speed[t], 3)
-                    )
-                ]
+                    ),
+                    timestep=t,
+                )
                 constraints += _propulsion_physical_feasibility_constraints(
                     self.propulsion_model,
                     advance_speed[t],
@@ -2636,6 +2661,7 @@ class JointPathContinuousSpeedPowerOptimizer:
         # ================================================= RESULTS ====================================================
 
         if _solver_succeeded(problem, active_label):
+            constraints.report(self, "joint", problem.status, interval_sail_fraction=interval_sail_fraction)
             gen_on_out = _value_array(generator_dispatch.gen_on)
             gen_startup_out = _value_array(generator_dispatch.startup)
             gen_shutdown_out = _value_array(generator_dispatch.shutdown)
@@ -2841,7 +2867,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         base_set_radius=1,
         verbose=False,
     ):
-        constraints = []
+        constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
         self.sol = None
         self.failure_reason = None
@@ -3126,19 +3152,23 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             ]
 
             for j in range(2):
-                constraints += [
+                constraints.add_relaxation(
+                    "through_water_speed",
                     ship_speed_rel_water_mag_split[t, j] >= cp.norm(
                         cp.hstack([
                             ship_speed_x_split_rel_water[t, j],
                             ship_speed_y_split_rel_water[t, j],
                         ]),
                         2,
-                    )
-                ]
+                    ),
+                    timestep=t, leg=j,
+                )
 
-        constraints += [
-            speed_rel_water_mag >= cp.sum(ship_speed_rel_water_mag_split, axis=1) / 2
-        ]
+        constraints.add_relaxation(
+            "mean_through_water_speed",
+            speed_rel_water_mag >= cp.sum(ship_speed_rel_water_mag_split, axis=1) / 2,
+            axes=("timestep",),
+        )
         # ================================= RESISTANCE =================================
         wind_resistance = cp.Variable(T_future)
         calm_water_resistance = cp.Variable(T_future, nonneg=True)
@@ -3165,22 +3195,27 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
                     c1 = wind_model_future[s, t, :]
 
                     # Same-segment case: s at t and s at t+1
-                    constraints += [
+                    same_segment_inactive = 2 - path_set_selection[t, s] - path_set_selection[t + 1, s]
+                    constraints.add_relaxation(
+                        "wind_resistance",
                         wind_resistance[t] >=
                         c1[0]
                         + c1[1] * normalized_speed[t]
                         + c1[2] * cp.square(normalized_speed[t])
                         + c1[3] * cp.power(normalized_speed[t], 3)
                         + c1[4] * cp.power(normalized_speed[t], 4)
-                        - WIND_BIG_M * (2 - path_set_selection[t, s] - path_set_selection[t + 1, s])
-                    ]
+                        - WIND_BIG_M * same_segment_inactive,
+                        timestep=t, inactive=same_segment_inactive, branch=f"segment {s}",
+                    )
 
 
                     # Transition case: s -> s+1
                     if s < nb_path_sets - 1:
                         c2 = wind_model_future[s + 1, t, :]
+                        transition_inactive = 2 - path_set_selection[t, s] - path_set_selection[t + 1, s + 1]
 
-                        constraints += [
+                        constraints.add_relaxation(
+                            "wind_resistance",
                             wind_resistance[t] >=
                             0.5 * (
                                 c1[0]
@@ -3194,18 +3229,21 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
                                 + c2[3] * cp.power(normalized_speed[t], 3)
                                 + c2[4] * cp.power(normalized_speed[t], 4)
                             )
-                            - WIND_BIG_M * (2 - path_set_selection[t, s] - path_set_selection[t + 1, s + 1])
-                        ]
+                            - WIND_BIG_M * transition_inactive,
+                            timestep=t, inactive=transition_inactive, branch=f"segments {s} -> {s + 1}",
+                        )
 
 
-                constraints += [
+                constraints.add_relaxation(
+                    "calm_water_resistance",
                     calm_water_resistance[t] >=
                     self.calm_model.res_coeffs[0]
                     + self.calm_model.res_coeffs[1] * normalized_rel_speed[t]
                     + self.calm_model.res_coeffs[2] * cp.square(normalized_rel_speed[t])
                     + self.calm_model.res_coeffs[3] * cp.power(normalized_rel_speed[t], 3)
-                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4)
-                ]
+                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4),
+                    timestep=t,
+                )
             else:
                 constraints += [
                     wind_resistance[t] == 0,
@@ -3213,9 +3251,10 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
                     total_resistance[t] == 0,
                 ]
 
-        constraints += [
-            total_resistance >= wind_resistance + calm_water_resistance
-        ]
+        constraints.add_relaxation(
+            "total_resistance", total_resistance >= wind_resistance + calm_water_resistance,
+            axes=("timestep",),
+        )
 
         # ================================= PROPULSION =================================
         res_per_prop = cp.Variable(T_future, nonneg=True)
@@ -3231,7 +3270,8 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
 
         for t in range(T_future):
             if interval_sail[t]:
-                constraints += [
+                constraints.add_relaxation(
+                    "propulsion_power",
                     prop_power[t] >= self.ship.propulsion.nb_propellers * (
                         self.propulsion_model.power_coeffs[0]
                         + self.propulsion_model.power_coeffs[1] * res_per_prop[t] / self.propulsion_model.max_thrust
@@ -3240,8 +3280,9 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
                         + self.propulsion_model.power_coeffs[4] * norm_adv_speed[t]
                         + self.propulsion_model.power_coeffs[5] * cp.square(norm_adv_speed[t])
                         + self.propulsion_model.power_coeffs[6] * cp.power(norm_adv_speed[t], 3)
-                    )
-                ]
+                    ),
+                    timestep=t,
+                )
                 constraints += _propulsion_physical_feasibility_constraints(
                     self.propulsion_model,
                     advance_speed[t],
@@ -3254,13 +3295,14 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         dispatch_set_selection = path_set_selection
         if self.sequential_speed_power:
             if not _solve_fixed_path_speed_stage(
-                self, constraints, prop_power, timestep_dt_h, label, verbose=verbose
+                self, constraints, prop_power, timestep_dt_h, label,
+                verbose=verbose, interval_sail_fraction=interval_sail_fraction,
             ):
                 return 0
             dispatch_prop_power = cp.Constant(prop_power.value)
             # At an exact waypoint, distance alone does not identify the selected segment.
             dispatch_set_selection = cp.Constant(np.rint(path_set_selection.value))
-            constraints = []
+            constraints = RelaxationConstraints()
 
         # ================================= SOLAR POWER =================================
         solar_power = cp.Variable(T_future, nonneg=True)
@@ -3364,6 +3406,10 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
             stage="dispatch" if self.sequential_speed_power else None,
         ):
             return 0
+        constraints.report(
+            self, "dispatch" if self.sequential_speed_power else "joint", problem.status,
+            interval_sail_fraction=interval_sail_fraction,
+        )
 
         # ================================= RESULTS =================================
         d_opt = np.asarray(d.value, dtype=float)
@@ -3743,7 +3789,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         verbose=False,
         reference_path_distance=None,
     ):
-        constraints = []
+        constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
         self.failure_reason = None
         self.optimizer_propulsion_energy_mwh = None
@@ -3905,12 +3951,14 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         ]
 
         for t in range(T_future):
-            constraints += [
+            constraints.add_relaxation(
+                "through_water_speed",
                 speed_rel_water_mag[t] >= cp.norm(
                     cp.hstack([speed_rel_water_x[t], speed_rel_water_y[t]]),
                     2,
-                )
-            ]
+                ),
+                timestep=t,
+            )
         # ================================= RESISTANCE =================================
         wind_resistance = cp.Variable(T_future)
         calm_water_resistance = cp.Variable(T_future, nonneg=True)
@@ -3933,33 +3981,38 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             if interval_sail_fraction[t] > 0.01:
                 c1 = wind_model_future[t, :]
 
-                constraints += [
+                constraints.add_relaxation(
+                    "wind_resistance",
                     wind_resistance[t] >=
                     c1[0]
                     + c1[1] * normalized_speed[t]
                     + c1[2] * cp.square(normalized_speed[t])
                     + c1[3] * cp.power(normalized_speed[t], 3)
-                    + c1[4] * cp.power(normalized_speed[t], 4)
-                ]
+                    + c1[4] * cp.power(normalized_speed[t], 4),
+                    timestep=t,
+                )
 
 
-                constraints += [
+                constraints.add_relaxation(
+                    "calm_water_resistance",
                     calm_water_resistance[t] >=
                     self.calm_model.res_coeffs[0]
                     + self.calm_model.res_coeffs[1] * normalized_rel_speed[t]
                     + self.calm_model.res_coeffs[2] * cp.square(normalized_rel_speed[t])
                     + self.calm_model.res_coeffs[3] * cp.power(normalized_rel_speed[t], 3)
-                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4)
-                ]
+                    + self.calm_model.res_coeffs[4] * cp.power(normalized_rel_speed[t], 4),
+                    timestep=t,
+                )
             else:
                 constraints += [
                     wind_resistance[t] == 0,
                     calm_water_resistance[t] == 0,
                     total_resistance[t] == 0,
                 ]
-        constraints += [
-            total_resistance >= wind_resistance + calm_water_resistance
-        ]
+        constraints.add_relaxation(
+            "total_resistance", total_resistance >= wind_resistance + calm_water_resistance,
+            axes=("timestep",),
+        )
 
         # ================================= PROPULSION =================================
         res_per_prop = cp.Variable(T_future, nonneg=True)
@@ -3975,7 +4028,8 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
 
         for t in range(T_future):
             if interval_sail[t]:
-                constraints += [
+                constraints.add_relaxation(
+                    "propulsion_power",
                     prop_power[t] >= self.ship.propulsion.nb_propellers * (
                         self.propulsion_model.power_coeffs[0]
                         + self.propulsion_model.power_coeffs[1] * res_per_prop[t] / self.propulsion_model.max_thrust
@@ -3984,8 +4038,9 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
                         + self.propulsion_model.power_coeffs[4] * norm_adv_speed[t]
                         + self.propulsion_model.power_coeffs[5] * cp.square(norm_adv_speed[t])
                         + self.propulsion_model.power_coeffs[6] * cp.power(norm_adv_speed[t], 3)
-                    )
-                ]
+                    ),
+                    timestep=t,
+                )
                 constraints += _propulsion_physical_feasibility_constraints(
                     self.propulsion_model,
                     advance_speed[t],
@@ -3997,11 +4052,12 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         dispatch_prop_power = prop_power
         if self.sequential_speed_power:
             if not _solve_fixed_path_speed_stage(
-                self, constraints, prop_power, timestep_dt_h, optimizer_label, verbose=verbose
+                self, constraints, prop_power, timestep_dt_h, optimizer_label,
+                verbose=verbose, interval_sail_fraction=interval_sail_fraction,
             ):
                 return 0
             dispatch_prop_power = cp.Constant(prop_power.value)
-            constraints = []
+            constraints = RelaxationConstraints()
 
         # ================================= SOLAR POWER =================================
         solar_power = cp.Variable(T_future, nonneg=True)
@@ -4098,6 +4154,10 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             stage="dispatch" if self.sequential_speed_power else None,
         ):
             return 0
+        constraints.report(
+            self, "dispatch" if self.sequential_speed_power else "joint", problem.status,
+            interval_sail_fraction=interval_sail_fraction,
+        )
 
         # ================================= RESULTS =================================
         d_opt = np.asarray(d.value, dtype=float)

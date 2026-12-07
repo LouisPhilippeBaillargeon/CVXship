@@ -187,6 +187,36 @@ Each run writes to `results/runs/<timestamp>_<name>/` with input snapshots,
 plots, solution pickles, `summary.csv`, `summary.json`, `manifest.json`, and
 `console.log`.
 
+Use `relaxation_slack/summary.csv` to find the worst signed slack in native
+units and the worst relative slack for each relaxed equality. Each worst sample
+is selected independently by magnitude and includes its solve and location.
+The files under `relaxation_slack/samples/` contain the solved value, the bound
+from the actual optimization constraint, and `slack = value - bound`. Relative
+slack divides the signed slack by the magnitude of the bound. For ground and
+through-water leg distances, the numerator and bound sum both legs of the
+timestep, and the summary counts that ratio once. Both leg rows show the same
+timestep ratio alongside their individual absolute slacks. A zero bound or an
+incomplete pair leaves the relative result blank. Relative slack is a ratio in
+the CSVs (`0.01` means 1%) and a percentage in the log.
+
+Zero slack indicates equality, a positive value indicates a loose bound,
+and a negative value indicates a residual on the infeasible side. Timestep,
+leg, generator, and dispatch slot indices are zero-based within the solve. The
+report includes only intervals with a positive sailing fraction, using the
+parent timestep for each generator dispatch slot. Wind entries cover the selected branch of each
+conditional bound. Ground-leg distance slack is reported for JoPSPo-C, where
+the leg distances determine speed. Scenario batches also write
+`relaxation_slack/summary.csv` in the batch folder with the worst samples across
+the scenario runs for each constraint.
+
+Comparison plots are under `plots/optimizer_vs_evaluated_variables/`. The
+`reconstruction.*` and `approximation.*` metrics in `debug.log` describe
+reconstructed quantities and fit errors.
+
+The path-aligned 2D wind fit defaults to a `0.001 MN` lower bound on the
+coefficient of normalized linear ground speed. Rebuild older path-aligned
+wind caches with `new_weather = true` before reusing them.
+
 To create another test case, copy an existing named case folder, edit the TOMLs,
 and run the new folder with `--case`.
 

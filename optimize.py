@@ -58,6 +58,7 @@ from lib.utils import point_in_sets, dx_dy_km, classify_timesteps, _assert_finit
 from lib.evaluation import compute_non_convex_cost_all_timesteps_nc_interpolated
 from lib.weather_interpolation import prepare_nc_interp_source
 from lib.debug_diagnostics import clear_debug_reports, print_debug_report
+from lib.relaxation_slack import RelaxationSlackReport
 from lib import logging_utils as log
 from lib.experiment import (
     complete_run_results,
@@ -905,6 +906,16 @@ def _batch_record_is_complete(record):
     return expected.issubset(completed)
 
 
+def _write_batch_slack_summary(batch_dir, scenario_records):
+    report = RelaxationSlackReport(batch_dir / "relaxation_slack")
+    report.write_summary(sample_directories=(
+        Path(record["run_dir"]) / "relaxation_slack"
+        for record in scenario_records.values()
+        if record.get("run_dir")
+    ))
+    log.progress("[BATCH] Relaxation slack summary: %s", report.directory / "summary.csv")
+
+
 def _run_case_batch(args, scenarios):
     run_toml_options = load_case_run_options(args.case)
     expected = _expected_optimizer_keys(args, run_toml_options)
@@ -958,6 +969,7 @@ def _run_case_batch(args, scenarios):
     manifest = _read_json(manifest_path)
     manifest["status"] = "failed" if failures else "completed"
     manifest["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _write_batch_slack_summary(batch_dir, manifest["scenarios"])
     _write_json(manifest_path, manifest)
     log.progress("[BATCH] Batch manifest: %s", manifest_path)
     return 1 if failures else 0
@@ -1009,6 +1021,7 @@ def _resume_batch(batch_path):
     )
     manifest["status"] = "completed" if all_completed and not failures else "failed"
     manifest["resumed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _write_batch_slack_summary(manifest_path.parent, manifest["scenarios"])
     _write_json(manifest_path, manifest)
     return 1 if failures else 0
 
@@ -1189,8 +1202,8 @@ if __name__ == "__main__":
 
     all_solution_comparison_dir = "all_sol_compared"
 
-    def relaxation_quality_dir(optimizer_name):
-        return f"relaxation_quality/{optimizer_name}"
+    def optimizer_vs_evaluated_variables_dir(optimizer_name):
+        return f"optimizer_vs_evaluated_variables/{optimizer_name}"
 
     solution_records = []
     resume_mode = resume_run_dir is not None
@@ -1261,6 +1274,8 @@ if __name__ == "__main__":
         return new_rows
 
     clear_debug_reports()
+    relaxation_slack_report = RelaxationSlackReport(run_context.run_dir / "relaxation_slack")
+    relaxation_slack_report.write_summary()
     log.progress("[RUN] Loading case inputs")
     map = load_map(case_dir=run_context.case_dir)
     itinerary = load_itinerary(map, case_dir=run_context.case_dir, scenario=active_scenario)
@@ -1537,6 +1552,7 @@ if __name__ == "__main__":
         case_inputs=cache_case_inputs,
         weather_files=cache_weather_files,
         ordered_sets=True,
+        min_linear_speed_coefficient_mn=WindModelPathAligned2D.min_linear_speed_coefficient_mn,
         fit_plot_diagnostics_schema=1,
     )
 
@@ -1805,7 +1821,7 @@ if __name__ == "__main__":
                 ],
                 benchmark_label=f"{path_log_label(candidate, spacs_label)} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(spacs_key),
+                subfolder=optimizer_vs_evaluated_variables_dir(spacs_key),
                 map=path_spacs.map,
             )
 
@@ -1848,7 +1864,7 @@ if __name__ == "__main__":
                 ],
                 benchmark_label=f"{path_log_label(candidate, greedy_label)} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(greedy_key),
+                subfolder=optimizer_vs_evaluated_variables_dir(greedy_key),
                 map=map,
             )
 
@@ -1900,6 +1916,7 @@ if __name__ == "__main__":
                     f"{log_label} iteration {iteration}/{fipspo_ti_iterations}"
                 )
                 log.progress("[RUN] Starting %s", iteration_label)
+                relaxation_slack_report.attach(runner, optimizer_key, iteration=iteration)
                 ok = runner.optimize(
                     unit_commitment=False,
                     verbose=solver_verbose,
@@ -2093,7 +2110,7 @@ if __name__ == "__main__":
                 ],
                 benchmark_label=f"{log_label} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(optimizer_key),
+                subfolder=optimizer_vs_evaluated_variables_dir(optimizer_key),
                 map=runner.map,
             )
             return eval_sol
@@ -2141,6 +2158,7 @@ if __name__ == "__main__":
             runner.nc_sources = nc_sources
 
             log.progress("[RUN] Starting %s optimization", log_label)
+            relaxation_slack_report.attach(runner, optimizer_key)
             ok = runner.optimize(
                 unit_commitment=unit_commitment and optimizer_id in {FIPSPO_ST, FIPSPO_SEQ_ST},
                 verbose=solver_verbose,
@@ -2159,7 +2177,7 @@ if __name__ == "__main__":
                     ],
                     benchmark_label=f"{log_label} evaluated solution",
                     show=False,
-                    subfolder=relaxation_quality_dir(optimizer_key),
+                    subfolder=optimizer_vs_evaluated_variables_dir(optimizer_key),
                     map=runner.map,
                 )
             else:
@@ -2171,9 +2189,6 @@ if __name__ == "__main__":
 
     for candidate in path_candidates:
         run_fixed_path_suite(candidate)
-
-    if dimensions == "1D":
-        print_debug_report()
 
     if (
         (dimensions == "2D" or dimensions == "both")
@@ -2198,6 +2213,7 @@ if __name__ == "__main__":
         init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
         optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
         log.progress("[RUN] Starting %s optimization", jopspo_d_label)
+        relaxation_slack_report.attach(optimizer, JOPSPO_D)
         ok = optimizer.optimize(
             unit_commitment=unit_commitment,
             ordered_sets = ordered_sets,
@@ -2222,7 +2238,7 @@ if __name__ == "__main__":
                 [f"Convex {jopspo_d_label} solution", f"{jopspo_d_label} evaluated solution"],
                 benchmark_label=f"{jopspo_d_label} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(JOPSPO_D),
+                subfolder=optimizer_vs_evaluated_variables_dir(JOPSPO_D),
                 map=optimizer.map,
             )
         else:
@@ -2231,9 +2247,6 @@ if __name__ == "__main__":
             save_evaluated_solutions(
                 primary_path_record(JOPSPO_D, jopspo_d_label, jopspo_d_eval_sol),
             )
-
-        if dimensions == "2D":
-            print_debug_report()
 
     if (
         dimensions == "both"
@@ -2261,6 +2274,7 @@ if __name__ == "__main__":
         optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
 
         log.progress("[RUN] Starting %s optimization", jopspo_c_label)
+        relaxation_slack_report.attach(optimizer, JOPSPO_C)
         ok = optimizer.optimize(
             unit_commitment=unit_commitment,
             ordered_sets=ordered_sets,
@@ -2296,7 +2310,7 @@ if __name__ == "__main__":
                 [f"Convex {jopspo_c_label} solution", f"{jopspo_c_label} evaluated solution"],
                 benchmark_label=f"{jopspo_c_label} evaluated solution",
                 show=False,
-                subfolder=relaxation_quality_dir(JOPSPO_C),
+                subfolder=optimizer_vs_evaluated_variables_dir(JOPSPO_C),
                 map=optimizer.map,
             )
         else:
@@ -2305,8 +2319,6 @@ if __name__ == "__main__":
             save_evaluated_solutions(
                 primary_path_record(JOPSPO_C, jopspo_c_label, failed_sol),
             )
-
-        print_debug_report()
 
     available_comparison = [
         (label, sol)
@@ -2324,6 +2336,21 @@ if __name__ == "__main__":
         )
 
     log.progress("[RUN] Finalizing run summaries")
+    print_debug_report()
+    for row in relaxation_slack_report.write_summary():
+        relative = row.get("worst_relative_slack")
+        relative_summary = "undefined"
+        if relative is not None:
+            relative_summary = (
+                f"{relative:+.6%} per {row['relative_scope']} ({row['worst_relative_optimizer']}, "
+                f"{row['worst_relative_stage']}, iteration {row['worst_relative_iteration']})"
+            )
+        log.progress(
+            "[RUN] slack.%s worst=%+.6g %s (%s, %s, iteration %s), worst relative=%s",
+            row["constraint"], row["worst_slack"], row["unit"],
+            row["worst_optimizer"], row["worst_stage"], row["worst_iteration"],
+            relative_summary,
+        )
     summary_rows = complete_run_results(run_context, summary_rows)
     _print_result_table(summary_rows)
     if run_context.trajectory_generation_time_s is not None:

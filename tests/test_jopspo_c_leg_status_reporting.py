@@ -112,8 +112,8 @@ def test_jopspo_c_debug_diagnostics_accept_leg_distance_context():
 
     _record_jopspo_c(report, runner, ctx, {})
 
-    assert "slack.speed_mag_minus_leg_speed" in report.metrics
-    assert "slack.rel_speed_mag_minus_water_leg_speed" in report.metrics
+    assert "reconstruction.speed_mag_minus_leg_speed" in report.metrics
+    assert "reconstruction.rel_speed_mag_minus_water_leg_speed" in report.metrics
 
 
 def test_optimal_inaccurate_cost_and_status_are_reported(tmp_path):
