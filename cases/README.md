@@ -43,6 +43,18 @@ constant-speed-reference solve:
 fipspo_ti_iterations = 5  # default; total solves, not extra refinement solves
 ```
 
+FiPSPo-Seq-TI uses the same iteration count and constant-speed starting
+reference. Each iteration minimizes voyage propulsion energy and uses the resulting
+speed profile to sample weather for the next iteration. It retains the successful
+iteration with the lowest modeled propulsion energy, then minimizes dispatch cost
+once with that profile's propulsion demand and solar inputs fixed. The iteration
+CSV records the propulsion energy and selected iteration. FiPSPo-Seq-TI runs in
+the default `1D` and `both` suites.
+
+```powershell
+python optimize.py --case cases/halifax-grande-entree --optimizer fipspo_seq_ti --variant nov01
+```
+
 FiPSPo-Seq-SA and FiPSPo-Seq-ST use the same fixed route and weather model as
 FiPSPo-SA and FiPSPo-ST, respectively. Each minimizes propulsion energy before
 fixing the speed profile and optimizing dispatch. FiPSPo-Seq-ST also fixes the
@@ -57,6 +69,18 @@ python optimize.py --case cases/halifax-grande-entree --optimizer fipspo_seq_st 
 The run summary includes modeled and evaluated propulsion energy in MWh alongside
 operating cost and final SOC. A failed sequential solve identifies the speed or
 dispatch stage in `failure_reason`.
+
+JoPSPo-Seq-D and JoPSPo-Seq-C use the route and speed formulations of JoPSPo-D
+and JoPSPo-C, respectively. First they optimize the path and speed together to
+minimize total voyage propulsion energy. Then they fix the path, zone assignments,
+and propulsion demand and minimize dispatch cost. Seq-D uses two half-timestep
+dispatch slots, while Seq-C uses one per timestep. Seq-D runs in the default
+`2D` and `both` suites, and Seq-C runs in the default `both` suite.
+
+```powershell
+python optimize.py --case cases/halifax-grande-entree --optimizer jopspo_seq_d --variant nov01
+python optimize.py --case cases/halifax-grande-entree --optimizer jopspo_seq_c --variant nov01
+```
 
 Limit each MOSEK-backed CVXPY solve from `case.toml`:
 
@@ -195,8 +219,8 @@ propulsion fit. The report uses finite samples in intervals with a sailing
 fraction above 1%, excludes zero-duration segments, and applies the fit
 warnings' absolute tolerance of `1e-6` in each quantity's units.
 
-The optimizer rows use the solver values. FiPSPo-TI uses the selected
-iteration. SPaCS and Greedy use their evaluated values and the same case's
+The optimizer rows use the solver values. FiPSPo-TI and FiPSPo-Seq-TI use the
+selected iteration. SPaCS and Greedy use their evaluated values and the same case's
 1D wind fit as a speed reference. A failed solve without solution values
 has status `no_solution`. A resumed result from before this report was
 available has status `not_recorded`.

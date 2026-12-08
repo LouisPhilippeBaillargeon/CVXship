@@ -366,6 +366,7 @@ def plot_iteration_objective(
     directory=PLOTS,
     filename: str = "iteration_objective",
     text_size: str | bool = "default",
+    propulsion_energy: bool = False,
 ):
     set_ieee_plot_style()
     font_scale = plot_font_scale(text_size)
@@ -383,7 +384,7 @@ def plot_iteration_objective(
             "-o",
             linewidth=PLOT_LINEWIDTH,
             markersize=PLOT_MARKERSIZE,
-            label="evaluated objective",
+            label="modeled propulsion energy" if propulsion_energy else "evaluated objective",
         )
         if best_iteration is not None:
             best_mask = (iterations == int(best_iteration)) & finite
@@ -402,7 +403,7 @@ def plot_iteration_objective(
         ax.text(
             0.5,
             0.5,
-            "No feasible evaluated iterations",
+            "No successful speed iterations" if propulsion_energy else "No feasible evaluated iterations",
             ha="center",
             va="center",
             transform=ax.transAxes,
@@ -411,7 +412,8 @@ def plot_iteration_objective(
 
     if iterations.size:
         ax.set_xticks(iterations)
-    _finalize_axis(ax, "iteration", "evaluated objective [$]")
+    objective_label = "modeled propulsion energy [MWh]" if propulsion_energy else "evaluated objective [$]"
+    _finalize_axis(ax, "iteration", objective_label)
     path = _pdf_output_path(directory, filename)
     _save_and_maybe_show(
         fig,
@@ -972,7 +974,7 @@ def _is_jopspo_c_solution(sol, label) -> bool:
         if value is None:
             continue
         key = "".join(ch for ch in str(value).lower() if ch.isalnum())
-        if "jopspoc" in key or "jopspo_c" in key:
+        if "jopspoc" in key or "jopsposeqc" in key:
             return True
         if "jointpath" in key and "continuousspeed" in key:
             return True

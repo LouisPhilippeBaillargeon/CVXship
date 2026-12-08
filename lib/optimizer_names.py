@@ -10,21 +10,27 @@ SPACS = "spacs"
 GREEDY = "greedy"
 FIPSPO_SA = "fipspo_sa"
 FIPSPO_SEQ_SA = "fipspo_seq_sa"
+FIPSPO_SEQ_TI = "fipspo_seq_ti"
 FIPSPO_TI = "fipspo_ti"
 FIPSPO_ST = "fipspo_st"
 FIPSPO_SEQ_ST = "fipspo_seq_st"
 JOPSPO_C = "jopspo_c"
 JOPSPO_D = "jopspo_d"
+JOPSPO_SEQ_C = "jopspo_seq_c"
+JOPSPO_SEQ_D = "jopspo_seq_d"
 
 BASELINE_IDS = (SPACS, GREEDY)
 SELECTABLE_OPTIMIZER_IDS = (
     FIPSPO_SA,
     FIPSPO_SEQ_SA,
     FIPSPO_TI,
+    FIPSPO_SEQ_TI,
     FIPSPO_ST,
     FIPSPO_SEQ_ST,
     JOPSPO_C,
     JOPSPO_D,
+    JOPSPO_SEQ_C,
+    JOPSPO_SEQ_D,
 )
 
 
@@ -88,6 +94,12 @@ OPTIMIZER_NAMES = {
         class_name="FixedPathTrajectoryIndexedSpeedPowerOptimizer",
         aliases=("FiPSPo TI", "FiPSe-TI", "FiPSe TI", "fipse_ti"),
     ),
+    FIPSPO_SEQ_TI: OptimizerName(
+        id=FIPSPO_SEQ_TI,
+        display_label="FiPSPo-Seq-TI",
+        formal_name="Fixed-Path Sequential Speed and Power Optimization, Trajectory-Indexed Environment",
+        class_name="FixedPathSequentialTrajectoryIndexedSpeedPowerOptimizer",
+    ),
     FIPSPO_ST: OptimizerName(
         id=FIPSPO_ST,
         display_label="FiPSPo-ST",
@@ -114,6 +126,18 @@ OPTIMIZER_NAMES = {
         formal_name="Joint Path-Speed-Power Optimization, Discrete-Speed",
         class_name="JointPathDiscreteSpeedPowerOptimizer",
         aliases=("JoPSPo D", "JoPSe-D", "JoPSe D", "jopse_d"),
+    ),
+    JOPSPO_SEQ_C: OptimizerName(
+        id=JOPSPO_SEQ_C,
+        display_label="JoPSPo-Seq-C",
+        formal_name="Joint Path-Speed Optimization with Sequential Power Dispatch, Continuous-Speed",
+        class_name="JointPathSequentialContinuousSpeedPowerOptimizer",
+    ),
+    JOPSPO_SEQ_D: OptimizerName(
+        id=JOPSPO_SEQ_D,
+        display_label="JoPSPo-Seq-D",
+        formal_name="Joint Path-Speed Optimization with Sequential Power Dispatch, Discrete-Speed",
+        class_name="JointPathSequentialDiscreteSpeedPowerOptimizer",
     ),
 }
 

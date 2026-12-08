@@ -1432,7 +1432,8 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
                         deviation,
                     )
 
-        if source in {"JointPathContinuousSpeedPowerOptimizer", "JoPSPo-C"}:
+        continuous_label = canonicalize_optimizer_label(source)
+        if continuous_label in {"JoPSPo-C", "JoPSPo-Seq-C"}:
             crossing_point = getattr(sol, "crossing_point", None)
             if crossing_point is None:
                 return
@@ -1449,7 +1450,7 @@ def compute_non_convex_cost_all_timesteps_nc_interpolated(
                         route_validation_warnings,
                         warning_key,
                         (
-                            "JoPSPo-C transition relaxation uses aggregate/half-step "
+                            f"{continuous_label} transition relaxation uses aggregate/half-step "
                             f"transition physics, but evaluated timestep {t} crosses "
                             f"the set boundary at fraction {frac:.3f} of the timestep "
                             "distance."

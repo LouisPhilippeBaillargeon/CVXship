@@ -34,15 +34,15 @@ name = "jan01"
 departure_date = "2025-01-01"
 weather_variant = "jan01"
 
-#[[scenario]]
-#name = "mar01"
-#departure_date = "2025-03-01"
-#weather_variant = "mar01"
+[[scenario]]
+name = "mar01"
+departure_date = "2025-03-01"
+weather_variant = "mar01"
 
-#[[scenario]]
-#name = "jul01"
-#departure_date = "2025-07-01"
-#weather_variant = "jul01"
+[[scenario]]
+name = "jul01"
+departure_date = "2025-07-01"
+weather_variant = "jul01"
 
 [[scenario]]
 name = "sep01"

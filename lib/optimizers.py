@@ -22,10 +22,13 @@ from lib.optimizer_names import (
     FIPSPO_SA,
     FIPSPO_SEQ_SA,
     FIPSPO_SEQ_ST,
+    FIPSPO_SEQ_TI,
     FIPSPO_ST,
     FIPSPO_TI,
     JOPSPO_C,
     JOPSPO_D,
+    JOPSPO_SEQ_C,
+    JOPSPO_SEQ_D,
     SPACS,
     optimizer_display_label,
 )
@@ -36,8 +39,6 @@ from lib.logging_utils import solve_with_logging
 _CVXPY_SUCCESS_STATUSES = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
 _SPACS_LABEL = optimizer_display_label(SPACS)
 _FIPSPO_TI_LABEL = optimizer_display_label(FIPSPO_TI)
-_JOPSPO_D_LABEL = optimizer_display_label(JOPSPO_D)
-_JOPSPO_C_LABEL = optimizer_display_label(JOPSPO_C)
 
 
 def _cvxpy_variable_scalar_count(variable) -> int:
@@ -92,14 +93,14 @@ def _solve_optimizer_problem(runner, problem, optimizer_name: str, *, verbose: b
     return True
 
 
-def _solve_fixed_path_problem(runner, problem, label, *, verbose, stage=None):
+def _solve_speed_power_problem(runner, problem, label, *, verbose, stage=None, solve_kind="Fixed path"):
     solve_label = label if stage is None else f"{label} {stage} stage"
     speed_time, speed_status = (0.0, None)
     if stage == "dispatch":
         speed_time, speed_status = runner.solve_time, runner.solver_status
 
     solved = _solve_optimizer_problem(
-        runner, problem, solve_label, verbose=verbose, solve_kind="Fixed path"
+        runner, problem, solve_label, verbose=verbose, solve_kind=solve_kind,
     )
     runner.solve_time += speed_time
     if solved and _solver_succeeded(problem, solve_label):
@@ -115,17 +116,21 @@ def _solve_fixed_path_problem(runner, problem, label, *, verbose, stage=None):
     return False
 
 
-def _solve_fixed_path_speed_stage(
-    runner, constraints, prop_power, timestep_dt_h, label, *, verbose, interval_sail_fraction,
+def _solve_propulsion_energy_stage(
+    runner, constraints, prop_power, propulsion_dt_h, label, *,
+    verbose, interval_sail_fraction, solve_kind="Fixed path",
 ):
-    problem = cp.Problem(cp.Minimize(timestep_dt_h @ prop_power), constraints)
-    if not _solve_fixed_path_problem(runner, problem, label, verbose=verbose, stage="speed"):
+    propulsion_energy = cp.sum(cp.multiply(propulsion_dt_h, prop_power))
+    problem = cp.Problem(cp.Minimize(propulsion_energy), constraints)
+    if not _solve_speed_power_problem(
+        runner, problem, label, verbose=verbose, stage="speed", solve_kind=solve_kind,
+    ):
         return False
 
     constraints.report(runner, "speed", problem.status, interval_sail_fraction=interval_sail_fraction)
     runner.optimizer_propulsion_energy_mwh = float(problem.value)
     log.progress(
-        "[RUN] %s fixed propulsion demand at %.3f MWh for dispatch",
+        "[RUN] %s minimized propulsion energy to %.3f MWh",
         label,
         runner.optimizer_propulsion_energy_mwh,
     )
@@ -1389,6 +1394,9 @@ class JointPathDiscreteSpeedPowerOptimizer:
     solver_status: Optional[str] = field(default=None, init=False)
     solve_time: Optional[float] = field(default=None, init=False)
     failure_reason: Optional[str] = field(default=None, init=False)
+    optimizer_propulsion_energy_mwh: Optional[float] = field(default=None, init=False)
+    optimizer_id: ClassVar[str] = JOPSPO_D
+    sequential_speed_power: ClassVar[bool] = False
 
     def optimize(self,
         unit_commitment = False,
@@ -1404,7 +1412,13 @@ class JointPathDiscreteSpeedPowerOptimizer:
     ):
         constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _JOPSPO_D_LABEL)
+        self.sol = None
+        self.solver_status = None
+        self.solve_time = None
+        self.failure_reason = None
+        self.optimizer_propulsion_energy_mwh = None
+        label = optimizer_display_label(self.optimizer_id)
+        _require_convex_ship_models(self, label)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
         if transition_overlap_tol_km < 0.0:
             raise ValueError("transition_overlap_tol_km must be nonnegative.")
@@ -1502,7 +1516,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 self.map.set_adj,
                 current_set=current_set,
                 destination_set=int(port_set_idx[-1]),
-                optimizer_name=_JOPSPO_D_LABEL,
+                optimizer_name=label,
             )
 
             log.debug("Ordered set ids from %s: %s", ordered_set_source, ordered_set_ids)
@@ -1639,7 +1653,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
                     if allowed_set_mask[t, z] < 0.5:
                         constraints += [set_selection[t, z] == 0]
 
-            log.debug("Restricted %s sets to base +/- %s.", _JOPSPO_D_LABEL, base_set_radius)
+            log.debug("Restricted %s sets to base +/- %s.", label, base_set_radius)
 
         # ================================================ EARTH-FIXED SPEED ==========================================
         ship_speed_x = cp.Variable((T_future, H))
@@ -1825,15 +1839,28 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 else:
                     constraints += [prop_power[t, h] == 0]
 
+        dispatch_prop_power = prop_power
+        dispatch_set_selection = set_selection
+        if self.sequential_speed_power:
+            if not _solve_propulsion_energy_stage(
+                self, constraints, prop_power, half_dt_h[:, None], label,
+                verbose=verbose, interval_sail_fraction=interval_sail_fraction, solve_kind="MICP",
+            ):
+                return 0
+            dispatch_prop_power = cp.Constant(prop_power.value)
+            dispatch_set_selection = cp.Constant(np.rint(set_selection.value))
+            constraints = RelaxationConstraints()
+
         # ================================================= SOLAR POWER ================================================
         solar_power = cp.Variable((T_future, H))
         irr_future = self.weather.irradiance[:, self.states.timesteps_completed : self.states.timesteps_completed + T_future]
+        solar_factor = self.ship.solarPanels.area * self.ship.solarPanels.efficiency
         constraints += [solar_power >= 0]
 
         for t in range(T_future):
             constraints += [
-                solar_power[t, 0] <= self.ship.solarPanels.area * self.ship.solarPanels.efficiency * (set_selection[t, :] @ irr_future[:, t]),
-                solar_power[t, 1] <= self.ship.solarPanels.area * self.ship.solarPanels.efficiency * (set_selection[t + 1, :] @ irr_future[:, t]),
+                solar_power[t, 0] <= solar_factor * (dispatch_set_selection[t, :] @ irr_future[:, t]),
+                solar_power[t, 1] <= solar_factor * (dispatch_set_selection[t + 1, :] @ irr_future[:, t]),
             ]
 
         # ================================================= SHORE POWER ================================================
@@ -1906,7 +1933,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 k = 2 * t + h
                 constraints += [
                     cp.sum(generation_power[:, k], axis=0)
-                    == prop_power[t, h]
+                    == dispatch_prop_power[t, h]
                     + auxiliary_power[t]
                     - solar_power[t, h]
                     - battery_discharge[t, h]
@@ -1929,18 +1956,20 @@ class JointPathDiscreteSpeedPowerOptimizer:
         # ================================================= SOLVE ======================================================
         problem = cp.Problem(objective, constraints)
 
-        if not _solve_optimizer_problem(
+        dispatch_stage = "dispatch" if self.sequential_speed_power else None
+        if _solve_speed_power_problem(
             self,
             problem,
-            _JOPSPO_D_LABEL,
+            label,
             verbose=verbose,
-            solve_kind="MICP",
+            stage=dispatch_stage,
+            solve_kind="MICP" if dispatch_stage is None or unit_commitment else "Dispatch",
         ):
-            return 0
-
-        # ================================================= RESULTS ====================================================
-        if _solver_succeeded(problem, _JOPSPO_D_LABEL):
-            constraints.report(self, "joint", problem.status, interval_sail_fraction=interval_sail_fraction)
+            # ================================================= RESULTS ====================================================
+            constraints.report(
+                self, dispatch_stage or "joint", problem.status,
+                interval_sail_fraction=interval_sail_fraction,
+            )
 
             gen_on_out = _value_array(generator_dispatch.gen_on)
             gen_startup_out = _value_array(generator_dispatch.startup)
@@ -1991,7 +2020,7 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 interval_sail_fraction  = interval_sail_fraction,
                 total_distance          = float(np.sum(step_distance_out)),
 
-                set_selection          = np.array(set_selection.value),
+                set_selection          = np.array(dispatch_set_selection.value),
                 ship_pos                = ship_pos_out,
                 ship_speed              = ship_speed_out,
                 speed_mag               = speed_mag_out,
@@ -2024,7 +2053,8 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 generator_transition_cost= generator_transition_cost,
                 generator_unit_commitment=unit_commitment,
                 zone_membership_binary_count=self.zone_membership_binary_count,
-                solver_status=problem.status,
+                first_stage_optimizer=label if self.sequential_speed_power else None,
+                solver_status=self.solver_status,
             )
             annotate_fit_range_warnings(
                 self.sol,
@@ -2033,11 +2063,11 @@ class JointPathDiscreteSpeedPowerOptimizer:
                 ship=self.ship,
             )
             record_optimizer_debug(
-                _JOPSPO_D_LABEL,
+                label,
                 self,
                 {
-                    "mode": JOPSPO_D,
-                    "set_selection": set_selection.value,
+                    "mode": self.optimizer_id,
+                    "set_selection": dispatch_set_selection.value,
                     "ship_speed_vec": ship_speed_out,
                     "rel_speed_vec": speed_rel_water_out,
                     "speed_mag": speed_mag.value,
@@ -2055,10 +2085,15 @@ class JointPathDiscreteSpeedPowerOptimizer:
             )
             return 1
 
-        else:
-            log.error("%s optimization status: %s", _JOPSPO_D_LABEL, problem.status)
-            self.failure_reason = f"solver_status:{problem.status}"
-            return 0
+        return 0
+
+
+class JointPathSequentialDiscreteSpeedPowerOptimizer(JointPathDiscreteSpeedPowerOptimizer):
+    """Minimize propulsion energy over the route, then dispatch for its half-step demand."""
+
+    optimizer_id = JOPSPO_SEQ_D
+    sequential_speed_power = True
+
 
 @dataclass
 class JointPathContinuousSpeedPowerOptimizer:
@@ -2084,6 +2119,9 @@ class JointPathContinuousSpeedPowerOptimizer:
     solver_status: Optional[str] = field(default=None, init=False)
     solve_time: Optional[float] = field(default=None, init=False)
     failure_reason: Optional[str] = field(default=None, init=False)
+    optimizer_propulsion_energy_mwh: Optional[float] = field(default=None, init=False)
+    optimizer_id: ClassVar[str] = JOPSPO_C
+    sequential_speed_power: ClassVar[bool] = False
 
     def optimize(self,
         unit_commitment = False,
@@ -2100,7 +2138,13 @@ class JointPathContinuousSpeedPowerOptimizer:
     ):
         constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
-        _require_convex_ship_models(self, _JOPSPO_C_LABEL)
+        self.sol = None
+        self.solver_status = None
+        self.solve_time = None
+        self.failure_reason = None
+        self.optimizer_propulsion_energy_mwh = None
+        label = optimizer_display_label(self.optimizer_id)
+        _require_convex_ship_models(self, label)
         transition_overlap_tol_km = float(transition_overlap_tol_km)
         if transition_overlap_tol_km < 0.0:
             raise ValueError("transition_overlap_tol_km must be nonnegative.")
@@ -2126,7 +2170,7 @@ class JointPathContinuousSpeedPowerOptimizer:
         interval_sail = interval_sail_fraction > 0.5
         interval_port_idx = _future_interval_port_idx(self.itinerary, self.states, T_future, port_idx)
         if use_transition_wind_model and self.wind_model_nd is None:
-            raise ValueError("JoPSPo-C transition wind model option requires wind_model_nd.")
+            raise ValueError(f"{label} transition wind model option requires wind_model_nd.")
         transition_valid_pairs = (
             getattr(self.wind_model_nd, "valid_pairs", None)
             if use_transition_wind_model
@@ -2134,7 +2178,7 @@ class JointPathContinuousSpeedPowerOptimizer:
         )
         if use_transition_wind_model and transition_valid_pairs is not None and not enforce_adjacency:
             raise ValueError(
-                "JoPSPo-C transition wind model is fitted only for adjacent set pairs; "
+                f"{label} transition wind model is fitted only for adjacent set pairs; "
                 "use enforce_adjacency=True or fit transition coefficients for all allowed pairs."
             )
 
@@ -2212,7 +2256,7 @@ class JointPathContinuousSpeedPowerOptimizer:
                 self.map.set_adj,
                 current_set=current_set,
                 destination_set=int(port_set_idx[-1]),
-                optimizer_name=_JOPSPO_C_LABEL,
+                optimizer_name=label,
             )
 
             log.debug("Ordered set ids from %s: %s", ordered_set_source, ordered_set_ids)
@@ -2354,7 +2398,7 @@ class JointPathContinuousSpeedPowerOptimizer:
                     if allowed_set_mask[t, z] < 0.5:
                         constraints += [set_selection[t, z] == 0]
 
-            log.debug("Restricted JoPSPo-C sets to base +/- %s.", base_set_radius)
+            log.debug("Restricted %s sets to base +/- %s.", label, base_set_radius)
 
         # ================================================ EARTH-FIXED SPEED ==========================================
         ship_speed_x = cp.Variable(T_future)
@@ -2578,15 +2622,30 @@ class JointPathContinuousSpeedPowerOptimizer:
             else:
                 constraints += [prop_power[t] == 0]
 
+        dispatch_prop_power = prop_power
+        dispatch_set_selection = set_selection
+        if self.sequential_speed_power:
+            if not _solve_propulsion_energy_stage(
+                self, constraints, prop_power, timestep_dt_h, label,
+                verbose=verbose, interval_sail_fraction=interval_sail_fraction, solve_kind="MICP",
+            ):
+                return 0
+            dispatch_prop_power = cp.Constant(prop_power.value)
+            dispatch_set_selection = cp.Constant(np.rint(set_selection.value))
+            constraints = RelaxationConstraints()
+
         # ================================================= SOLAR POWER ================================================
         solar_power = cp.Variable(T_future)
         irr_future = self.weather.irradiance[:, self.states.timesteps_completed : self.states.timesteps_completed + T_future]
+        solar_factor = self.ship.solarPanels.area * self.ship.solarPanels.efficiency
         constraints += [solar_power >= 0]
 
         for t in range(T_future):
-            constraints += [
-                solar_power[t] <= self.ship.solarPanels.area * self.ship.solarPanels.efficiency * (set_selection[t, :] @ irr_future[:, t] + set_selection[t + 1, :] @ irr_future[:, t])/2
-            ]
+            irradiance = (
+                dispatch_set_selection[t, :] @ irr_future[:, t]
+                + dispatch_set_selection[t + 1, :] @ irr_future[:, t]
+            ) / 2
+            constraints += [solar_power[t] <= solar_factor * irradiance]
 
         # ================================================= SHORE POWER ================================================
         shore_power = cp.Variable(T_future)
@@ -2650,7 +2709,7 @@ class JointPathContinuousSpeedPowerOptimizer:
         for t in range(T_future):
             constraints += [
                 cp.sum(generation_power[:, t], axis=0)
-                == prop_power[t]
+                == dispatch_prop_power[t]
                 + auxiliary_power[t]
                 - solar_power[t]
                 - battery_discharge[t]
@@ -2670,26 +2729,26 @@ class JointPathContinuousSpeedPowerOptimizer:
         # ================================================= SOLVE ======================================================
         problem = cp.Problem(objective, constraints)
 
-        active_label = _JOPSPO_C_LABEL
-        if not _solve_optimizer_problem(
+        dispatch_stage = "dispatch" if self.sequential_speed_power else None
+        if _solve_speed_power_problem(
             self,
             problem,
-            active_label,
+            label,
             verbose=verbose,
-            solve_kind="MICP",
+            stage=dispatch_stage,
+            solve_kind="MICP" if dispatch_stage is None or unit_commitment else "Dispatch",
         ):
-            return 0
-
-        # ================================================= RESULTS ====================================================
-
-        if _solver_succeeded(problem, active_label):
-            constraints.report(self, "joint", problem.status, interval_sail_fraction=interval_sail_fraction)
+            # ================================================= RESULTS ====================================================
+            constraints.report(
+                self, dispatch_stage or "joint", problem.status,
+                interval_sail_fraction=interval_sail_fraction,
+            )
             gen_on_out = _value_array(generator_dispatch.gen_on)
             gen_startup_out = _value_array(generator_dispatch.startup)
             gen_shutdown_out = _value_array(generator_dispatch.shutdown)
             generator_transition_cost = float(_value_array(generator_dispatch.transition_cost))
 
-            set_selection_out = np.asarray(set_selection.value, dtype=float)
+            set_selection_out = np.asarray(dispatch_set_selection.value, dtype=float)
             ship_pos_out = np.asarray(ship_pos.value, dtype=float)
             crossing_point_out = np.asarray(crossing_point.value, dtype=float)
             leg_metrics = _jopspo_c_leg_metrics(
@@ -2753,8 +2812,8 @@ class JointPathContinuousSpeedPowerOptimizer:
                 generator_transition_cost= generator_transition_cost,
                 generator_unit_commitment=unit_commitment,
                 zone_membership_binary_count=self.zone_membership_binary_count,
-                first_stage_optimizer   = _JOPSPO_C_LABEL,
-                solver_status=problem.status,
+                first_stage_optimizer   = label,
+                solver_status=self.solver_status,
             )
             annotate_fit_range_warnings(
                 self.sol,
@@ -2767,12 +2826,12 @@ class JointPathContinuousSpeedPowerOptimizer:
                 ship=self.ship,
             )
             record_optimizer_debug(
-                active_label,
+                label,
                 self,
                 {
-                    "mode": JOPSPO_C,
+                    "mode": self.optimizer_id,
                     "use_transition_wind_model": use_transition_wind_model,
-                    "set_selection": set_selection.value,
+                    "set_selection": set_selection_out,
                     "ship_speed_x": ship_speed_x.value,
                     "ship_speed_y": ship_speed_y.value,
                     "leg_distance": leg_distance.value,
@@ -2794,10 +2853,15 @@ class JointPathContinuousSpeedPowerOptimizer:
             )
             return 1
 
-        else:
-            log.error("%s optimization status: %s", active_label, problem.status)
-            self.failure_reason = f"solver_status:{problem.status}"
-            return 0
+        return 0
+
+
+class JointPathSequentialContinuousSpeedPowerOptimizer(JointPathContinuousSpeedPowerOptimizer):
+    """Minimize propulsion energy over the route, then dispatch for its timestep demand."""
+
+    optimizer_id = JOPSPO_SEQ_C
+    sequential_speed_power = True
+
 
 @dataclass
 class FixedPathSpaceTimeSpeedPowerOptimizer:
@@ -3315,7 +3379,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         dispatch_prop_power = prop_power
         dispatch_set_selection = path_set_selection
         if self.sequential_speed_power:
-            if not _solve_fixed_path_speed_stage(
+            if not _solve_propulsion_energy_stage(
                 self, constraints, prop_power, timestep_dt_h, label,
                 verbose=verbose, interval_sail_fraction=interval_sail_fraction,
             ):
@@ -3419,7 +3483,7 @@ class FixedPathSpaceTimeSpeedPowerOptimizer:
         # ================================= SOLVE =================================
         problem = cp.Problem(objective, constraints)
 
-        if not _solve_fixed_path_problem(
+        if not _solve_speed_power_problem(
             self,
             problem,
             label,
@@ -3647,6 +3711,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
     solve_time: Optional[float] = field(default=None, init=False)
     failure_reason: Optional[str] = field(default=None, init=False)
     optimizer_propulsion_energy_mwh: Optional[float] = field(default=None, init=False)
+    speed_iteration_records: List[dict] = field(default_factory=list, init=False)
 
     def _optimizer_label(self):
         return optimizer_display_label(self.optimizer_id)
@@ -3803,82 +3868,15 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         log.debug("[%s] current_x: %s", self._optimizer_label(), current_x_ts[:5])
         log.debug("[%s] irradiance: %s", self._optimizer_label(), irradiance_ts[:5])
 
-    def optimize(
-        self,
-        unit_commitment=False,
-        initial_gen_on=None,
-        verbose=False,
-        reference_path_distance=None,
+    def _build_speed_model(
+        self, reference_path_distance, timestep_dt_h, instant_sail, port_idx,
+        interval_sail_fraction, speed_limit_partitions, total_path_length,
     ):
+        self._precompute_timesampled_weather_models(reference_path_distance=reference_path_distance)
         constraints = RelaxationConstraints()
         self.zone_membership_binary_count = 0
-        self.failure_reason = None
-        self.optimizer_propulsion_energy_mwh = None
-        self.sol = None
-        optimizer_label = self._optimizer_label()
-        _require_convex_ship_models(self, optimizer_label)
-
-        if unit_commitment:
-            log.warning(
-                "[%s WARNING] unit_commitment=True ignored; %s is kept binary-free.",
-                optimizer_label,
-                optimizer_label,
-            )
-            unit_commitment = False
-
-        if self.states.timesteps_completed >= self.itinerary.nb_timesteps:
-            raise ValueError("No timesteps left to optimize; trip is finished.")
-
-        T_future = self.itinerary.nb_timesteps - self.states.timesteps_completed
-        self._precompute_timesampled_weather_models(
-            reference_path_distance=reference_path_distance,
-        )
-        timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
-        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
-        auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
-
-        instant_sail, port_idx, interval_sail_fraction = classify_timesteps(self.itinerary)
-        instant_sail = instant_sail[self.states.timesteps_completed:]
-        port_idx = port_idx[self.states.timesteps_completed:]
-        interval_sail_fraction = interval_sail_fraction[self.states.timesteps_completed:]
+        T_future = len(timestep_dt_h)
         interval_sail = interval_sail_fraction > 0.5
-        interval_port_idx = _future_interval_port_idx(self.itinerary, self.states, T_future, port_idx)
-
-        # ================================= PATH GEOMETRY =================================
-        waypoints = np.asarray(self.waypoints, dtype=float)
-        path_set_ids = np.asarray(self.path_set_ids, dtype=int)
-        nb_path_sets = len(path_set_ids)
-
-        if waypoints.ndim != 2 or waypoints.shape[1] != 2:
-            raise ValueError("self.waypoints must have shape (N, 2).")
-        if waypoints.shape[0] < 2:
-            raise ValueError("self.waypoints must contain at least 2 points.")
-        if len(path_set_ids) != waypoints.shape[0] - 1:
-            raise ValueError("path_set_ids must have one set id per path segment.")
-
-        segment_vecs = waypoints[1:] - waypoints[:-1]
-        segment_lengths = np.linalg.norm(segment_vecs, axis=1)
-
-        if np.any(segment_lengths <= 0):
-            raise ValueError("Consecutive waypoints must be distinct.")
-
-        segment_dirs = segment_vecs / segment_lengths[:, None]
-        D_breaks = np.concatenate(([0.0], np.cumsum(segment_lengths)))
-        total_path_length = float(D_breaks[-1])
-
-        theta_seg = np.arctan2(segment_vecs[:, 1], segment_vecs[:, 0])
-        cos_seg = np.cos(theta_seg)
-        sin_seg = np.sin(theta_seg)
-
-        ship_speed_limit = _ship_speed_limit_matrix(
-            self.map, self.itinerary, self.states, self.ship, T_future
-        )
-        speed_limit_partitions = build_speed_limit_partitions(
-            D_breaks,
-            path_set_ids,
-            ship_speed_limit,
-            ship_max_speed_mps=float(self.ship.info.max_speed),
-        )
         use_speed_limit_partitions = bool(speed_limit_partitions["has_active_limit"])
 
         # ================================= DISTANCE VARIABLES =================================
@@ -4069,15 +4067,181 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             else:
                 constraints += [prop_power[t] == 0]
 
-        dispatch_prop_power = prop_power
-        if self.sequential_speed_power:
-            if not _solve_fixed_path_speed_stage(
-                self, constraints, prop_power, timestep_dt_h, optimizer_label,
+        return constraints, {
+            "path_distance": d,
+            "step_distance": step_distance,
+            "speed_mag": speed_mag,
+            "ship_speed_x": ship_speed_x,
+            "ship_speed_y": ship_speed_y,
+            "speed_rel_water_x": speed_rel_water_x,
+            "speed_rel_water_y": speed_rel_water_y,
+            "speed_rel_water_mag": speed_rel_water_mag,
+            "prop_power": prop_power,
+            "wind_resistance": wind_resistance,
+            "calm_water_resistance": calm_water_resistance,
+            "total_resistance": total_resistance,
+        }
+
+    def _retain_speed_profile(
+        self, build_model, reference_path_distance, timestep_dt_h, interval_sail_fraction,
+        *, iterations, verbose, set_report_iteration,
+    ):
+        label = self._optimizer_label()
+        best_model = None
+        best_record = None
+        best_weather = None
+        total_solve_time = 0.0
+        for iteration in range(1, iterations + 1):
+            iteration_label = label
+            if iterations > 1:
+                iteration_label = f"{label} speed iteration {iteration}/{iterations}"
+                log.progress("[RUN] Starting %s", iteration_label)
+            if set_report_iteration is not None:
+                set_report_iteration(iteration)
+            constraints, speed = build_model(reference_path_distance)
+            self.optimizer_propulsion_energy_mwh = None
+            solved = _solve_propulsion_energy_stage(
+                self, constraints, speed["prop_power"], timestep_dt_h, iteration_label,
                 verbose=verbose, interval_sail_fraction=interval_sail_fraction,
+            )
+            total_solve_time += self.solve_time
+            record = {
+                "iteration": iteration,
+                "label": iteration_label,
+                "optimizer_propulsion_energy_mwh": self.optimizer_propulsion_energy_mwh,
+                "optimizer_solve_time": self.solve_time,
+                "cumulative_solve_time": total_solve_time,
+                "solver_status": self.solver_status,
+                "failure_reason": self.failure_reason or "",
+                "selected_best": False,
+            }
+            self.speed_iteration_records.append(record)
+            if not solved:
+                break
+            reference_path_distance = speed["path_distance"].value
+            if best_record is None or (
+                record["optimizer_propulsion_energy_mwh"] < best_record["optimizer_propulsion_energy_mwh"]
             ):
+                best_model = speed
+                best_record = record
+                best_weather = {
+                    name: getattr(self, name)
+                    for name in (
+                        "ref", "wind_model_ts", "sampled_current_x", "sampled_current_y",
+                        "sampled_wind", "sampled_irradiance", "sampled_course_angle",
+                    )
+                }
+
+        self.solve_time = total_solve_time
+        if best_record is None:
+            return None
+
+        for name, value in best_weather.items():
+            setattr(self, name, value)
+        best_record["selected_best"] = True
+        self.solver_status = best_record["solver_status"]
+        self.optimizer_propulsion_energy_mwh = best_record["optimizer_propulsion_energy_mwh"]
+        self.failure_reason = None
+        if set_report_iteration is not None:
+            set_report_iteration(best_record["iteration"])
+        log.progress(
+            "[RUN] %s retained speed iteration %d (%.3f MWh) for dispatch",
+            label, best_record["iteration"], self.optimizer_propulsion_energy_mwh,
+        )
+        return best_model
+
+    def optimize(
+        self,
+        unit_commitment=False,
+        initial_gen_on=None,
+        verbose=False,
+        reference_path_distance=None,
+        *,
+        speed_iterations=1,
+        set_report_iteration=None,
+    ):
+        self.failure_reason = None
+        self.optimizer_propulsion_energy_mwh = None
+        self.solver_status = None
+        self.solve_time = None
+        self.sol = None
+        self.speed_iteration_records = []
+        optimizer_label = self._optimizer_label()
+        _require_convex_ship_models(self, optimizer_label)
+
+        if unit_commitment:
+            log.warning(
+                "[%s WARNING] unit_commitment=True ignored; %s is kept binary-free.",
+                optimizer_label,
+                optimizer_label,
+            )
+            unit_commitment = False
+
+        if self.states.timesteps_completed >= self.itinerary.nb_timesteps:
+            raise ValueError("No timesteps left to optimize; trip is finished.")
+        if speed_iterations < 1:
+            raise ValueError("speed_iterations must be at least 1.")
+
+        T_future = self.itinerary.nb_timesteps - self.states.timesteps_completed
+        timestep_dt_h = _future_dt_h(self.itinerary, self.states, T_future)
+        time_origin_datetime = _future_time_origin_datetime(self.itinerary, self.states)
+        auxiliary_power = _future_auxiliary_power(self.itinerary, self.states, T_future)
+
+        instant_sail, port_idx, interval_sail_fraction = classify_timesteps(self.itinerary)
+        instant_sail = instant_sail[self.states.timesteps_completed:]
+        port_idx = port_idx[self.states.timesteps_completed:]
+        interval_sail_fraction = interval_sail_fraction[self.states.timesteps_completed:]
+        interval_sail = interval_sail_fraction > 0.5
+        interval_port_idx = _future_interval_port_idx(self.itinerary, self.states, T_future, port_idx)
+
+        # ================================= PATH GEOMETRY =================================
+        waypoints = np.asarray(self.waypoints, dtype=float)
+        path_set_ids = np.asarray(self.path_set_ids, dtype=int)
+
+        if waypoints.ndim != 2 or waypoints.shape[1] != 2:
+            raise ValueError("self.waypoints must have shape (N, 2).")
+        if waypoints.shape[0] < 2:
+            raise ValueError("self.waypoints must contain at least 2 points.")
+        if len(path_set_ids) != waypoints.shape[0] - 1:
+            raise ValueError("path_set_ids must have one set id per path segment.")
+
+        segment_vecs = waypoints[1:] - waypoints[:-1]
+        segment_lengths = np.linalg.norm(segment_vecs, axis=1)
+
+        if np.any(segment_lengths <= 0):
+            raise ValueError("Consecutive waypoints must be distinct.")
+
+        segment_dirs = segment_vecs / segment_lengths[:, None]
+        D_breaks = np.concatenate(([0.0], np.cumsum(segment_lengths)))
+        total_path_length = float(D_breaks[-1])
+
+        ship_speed_limit = _ship_speed_limit_matrix(
+            self.map, self.itinerary, self.states, self.ship, T_future
+        )
+        speed_limit_partitions = build_speed_limit_partitions(
+            D_breaks,
+            path_set_ids,
+            ship_speed_limit,
+            ship_max_speed_mps=float(self.ship.info.max_speed),
+        )
+        def build_model(reference):
+            return self._build_speed_model(
+                reference, timestep_dt_h, instant_sail, port_idx, interval_sail_fraction,
+                speed_limit_partitions, total_path_length,
+            )
+
+        if self.sequential_speed_power:
+            speed = self._retain_speed_profile(
+                build_model, reference_path_distance, timestep_dt_h, interval_sail_fraction,
+                iterations=speed_iterations, verbose=verbose, set_report_iteration=set_report_iteration,
+            )
+            if speed is None:
                 return 0
-            dispatch_prop_power = cp.Constant(prop_power.value)
+            dispatch_prop_power = cp.Constant(speed["prop_power"].value)
             constraints = RelaxationConstraints()
+        else:
+            constraints, speed = build_model(reference_path_distance)
+            dispatch_prop_power = speed["prop_power"]
 
         # ================================= SOLAR POWER =================================
         solar_power = cp.Variable(T_future, nonneg=True)
@@ -4166,7 +4330,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         # ================================= SOLVE =================================
         problem = cp.Problem(objective, constraints)
 
-        if not _solve_fixed_path_problem(
+        if not _solve_speed_power_problem(
             self,
             problem,
             optimizer_label,
@@ -4180,7 +4344,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
         )
 
         # ================================= RESULTS =================================
-        d_opt = np.asarray(d.value, dtype=float)
+        d_opt = np.asarray(speed["path_distance"].value, dtype=float)
         set_selection_full = np.zeros((T_future + 1, self.map.nb_sets), dtype=float)
 
         for t, d_km in enumerate(d_opt):
@@ -4188,20 +4352,11 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             s = int(np.clip(s, 0, len(path_set_ids) - 1))
             set_selection_full[t, int(path_set_ids[s])] = 1.0
 
-        ship_speed_out = np.stack(
-            [
-                np.asarray(speed_mag.value) * cos_t,
-                np.asarray(speed_mag.value) * sin_t,
-            ],
-            axis=1,
-        )
-        speed_rel_water_out = np.stack(
-            [
-                np.asarray(speed_rel_water_x.value),
-                np.asarray(speed_rel_water_y.value),
-            ],
-            axis=1,
-        )
+        speed_values = {name: np.asarray(expr.value) for name, expr in speed.items()}
+        ship_speed_out = np.column_stack((speed_values["ship_speed_x"], speed_values["ship_speed_y"]))
+        speed_rel_water_out = np.column_stack((
+            speed_values["speed_rel_water_x"], speed_values["speed_rel_water_y"],
+        ))
         def _xy_from_distance(d_abs):
             s = np.searchsorted(D_breaks, d_abs, side="right") - 1
             s = int(np.clip(s, 0, len(segment_dirs) - 1))
@@ -4221,19 +4376,19 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             port_idx=port_idx,
             interval_sail_fraction=interval_sail_fraction,
             set_selection=set_selection_full,
-            total_distance=float(np.sum(step_distance.value)),
+            total_distance=float(np.sum(speed_values["step_distance"])),
 
             ship_pos=ship_pos_2d,
             ship_speed=ship_speed_out,
-            speed_mag=np.asarray(speed_mag.value),
+            speed_mag=speed_values["speed_mag"],
             speed_rel_water=speed_rel_water_out,
-            speed_rel_water_mag=np.asarray(speed_rel_water_mag.value),
+            speed_rel_water_mag=speed_values["speed_rel_water_mag"],
 
-            prop_power=np.asarray(prop_power.value),
+            prop_power=speed_values["prop_power"],
             auxiliary_power=auxiliary_power,
-            wind_resistance=np.asarray(wind_resistance.value),
-            calm_water_resistance=np.asarray(calm_water_resistance.value),
-            total_resistance=np.asarray(total_resistance.value),
+            wind_resistance=speed_values["wind_resistance"],
+            calm_water_resistance=speed_values["calm_water_resistance"],
+            total_resistance=speed_values["total_resistance"],
 
             generation_power=np.asarray(generation_power.value),
             gen_costs=np.asarray(gen_costs.value),
@@ -4250,7 +4405,7 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             path_set_ids=np.asarray(self.path_set_ids, dtype=int),
 
             crossing_point=None,
-            step_distance=np.asarray(step_distance.value),
+            step_distance=speed_values["step_distance"],
             segment_dt_h=None,
             timestep_dt_h=timestep_dt_h,
             time_origin_datetime=time_origin_datetime,
@@ -4277,23 +4432,24 @@ class FixedPathTrajectoryIndexedSpeedPowerOptimizer:
             self,
             {
                 "mode": self.optimizer_id,
-                "ship_speed_x": ship_speed_x.value,
-                "ship_speed_y": ship_speed_y.value,
-                "speed_rel_water_x": speed_rel_water_x.value,
-                "speed_rel_water_y": speed_rel_water_y.value,
-                "speed_mag": speed_mag.value,
-                "speed_rel_water_mag": speed_rel_water_mag.value,
-                "wind_resistance": wind_resistance.value,
-                "calm_water_resistance": calm_water_resistance.value,
-                "total_resistance": total_resistance.value,
-                "prop_power": prop_power.value,
+                **speed_values,
                 "generation_power": generation_power.value,
                 "gen_costs": gen_costs.value,
                 "gen_on": gen_on_out,
-                "wind_model_future": wind_model_future,
+                "wind_model_future": self.wind_model_ts.thrust_coeffs[0, :, :],
             },
         )
         return 1
+
+
+@dataclass
+class FixedPathSequentialTrajectoryIndexedSpeedPowerOptimizer(
+    FixedPathTrajectoryIndexedSpeedPowerOptimizer
+):
+    """Refine the speed profile under trajectory-indexed weather before dispatch."""
+
+    optimizer_id: str = FIPSPO_SEQ_TI
+    sequential_speed_power: ClassVar[bool] = True
 
 
 @dataclass

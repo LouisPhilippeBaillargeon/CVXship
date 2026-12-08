@@ -77,6 +77,54 @@ def test_sequential_reports_dispatch_failure_at_fixed_speed(fixed_path_options):
     assert sequential.optimizer_propulsion_energy_mwh == pytest.approx(2.0, abs=1e-5)
 
 
+@pytest.mark.parametrize("last_iteration_fails", [False, True])
+def test_trajectory_indexed_sequential_dispatches_once_on_the_best_speed(
+    monkeypatch, fixed_path_options, last_iteration_fails,
+):
+    references = []
+    stages = []
+    report_iterations = []
+    current_x = [[0, 0], [2, 0], [-25, -25] if last_iteration_fails else [-2, 0]]
+    irradiance = [[0, 0], [0.2, 0.3], [0.5, 0.6]]
+
+    def set_weather(runner, reference_path_distance=None):
+        index = len(references)
+        references.append(reference_path_distance)
+        runner.sampled_course_angle = np.zeros(2)
+        runner.sampled_current_x = np.array(current_x[index])
+        runner.sampled_current_y = np.zeros(2)
+        runner.sampled_irradiance = np.array(irradiance[index])
+        runner.wind_model_ts = SimpleNamespace(big_m_resistance=10, thrust_coeffs=np.zeros((1, 2, 5)))
+
+    solve = optimizers._solve_speed_power_problem
+
+    def record_solve(*args, stage=None, **kwargs):
+        stages.append(stage)
+        return solve(*args, stage=stage, **kwargs)
+
+    monkeypatch.setattr(
+        optimizers.FixedPathTrajectoryIndexedSpeedPowerOptimizer,
+        "_precompute_timesampled_weather_models", set_weather,
+    )
+    monkeypatch.setattr(optimizers, "_solve_speed_power_problem", record_solve)
+    runner = optimizers.FixedPathSequentialTrajectoryIndexedSpeedPowerOptimizer(**fixed_path_options)
+
+    assert runner.optimize(speed_iterations=3, set_report_iteration=report_iterations.append)
+    assert stages == ["speed", "speed", "speed", "dispatch"]
+    assert report_iterations == [1, 2, 3, 2]
+    assert references[0] is None
+    np.testing.assert_allclose(references[1], [0, 9, 36], atol=1e-3)
+    np.testing.assert_allclose(references[2], [0, 11.7, 36], atol=1e-3)
+    np.testing.assert_allclose(runner.sol.path_distance, references[2], atol=1e-6)
+    np.testing.assert_allclose(runner.sol.solar_power, [0.2, 0.3], atol=1e-7)
+    assert runner.sol.propulsion_energy_mwh == pytest.approx(1.62, abs=1e-5)
+    assert runner.sol.estimated_cost == pytest.approx(1.07, abs=1e-5)
+    records = runner.speed_iteration_records
+    assert [record["selected_best"] for record in records] == [False, True, False]
+    assert records[-1]["failure_reason"] == ("speed_stage:solver_status:infeasible" if last_iteration_fails else "")
+    assert runner.solve_time >= records[-1]["cumulative_solve_time"]
+
+
 @pytest.fixture
 def space_time_runner(monkeypatch, fixed_path_options):
     def set_weather(runner, **kwargs):

@@ -28,11 +28,14 @@ from lib.weather_override import (
 from lib.optimizers import (
     FixedPathSequentialSpaceTimeSpeedPowerOptimizer,
     FixedPathSequentialSpatiallyAveragedSpeedPowerOptimizer,
+    FixedPathSequentialTrajectoryIndexedSpeedPowerOptimizer,
     FixedPathSpatiallyAveragedSpeedPowerOptimizer,
     FixedPathSpaceTimeSpeedPowerOptimizer,
     FixedPathTrajectoryIndexedSpeedPowerOptimizer,
     JointPathContinuousSpeedPowerOptimizer,
     JointPathDiscreteSpeedPowerOptimizer,
+    JointPathSequentialContinuousSpeedPowerOptimizer,
+    JointPathSequentialDiscreteSpeedPowerOptimizer,
     ShortestPath,
     ShortestPathConstantSpeedController,
     SavedPath,
@@ -44,11 +47,14 @@ from lib.optimizer_names import (
     FIPSPO_SA,
     FIPSPO_SEQ_SA,
     FIPSPO_SEQ_ST,
+    FIPSPO_SEQ_TI,
     FIPSPO_ST,
     FIPSPO_TI,
     GREEDY,
     JOPSPO_C,
     JOPSPO_D,
+    JOPSPO_SEQ_C,
+    JOPSPO_SEQ_D,
     SELECTABLE_OPTIMIZER_IDS,
     SPACS,
     normalize_optimizer_id,
@@ -310,8 +316,24 @@ def _path_candidate_key(generator):
 def _fixed_path_optimizer_ids_for_dimensions(resolved_dimensions):
     keys = [SPACS, GREEDY, FIPSPO_TI]
     if resolved_dimensions in ("1D", "both"):
-        keys.extend([FIPSPO_SA, FIPSPO_SEQ_SA, FIPSPO_ST, FIPSPO_SEQ_ST])
+        keys.extend([FIPSPO_SEQ_TI, FIPSPO_SA, FIPSPO_SEQ_SA, FIPSPO_ST, FIPSPO_SEQ_ST])
     return keys
+
+
+def _joint_path_optimizers_for_dimensions(resolved_dimensions):
+    if resolved_dimensions == "1D":
+        return ()
+    discrete = (
+        (JOPSPO_D, JointPathDiscreteSpeedPowerOptimizer),
+        (JOPSPO_SEQ_D, JointPathSequentialDiscreteSpeedPowerOptimizer),
+    )
+    if resolved_dimensions == "2D":
+        return discrete
+    return (
+        *discrete,
+        (JOPSPO_C, JointPathContinuousSpeedPowerOptimizer),
+        (JOPSPO_SEQ_C, JointPathSequentialContinuousSpeedPowerOptimizer),
+    )
 
 
 def _path_scoped_key(path_key, optimizer_id, *, use_path_scope):
@@ -590,24 +612,24 @@ def _run_relative_path(run_context, path):
         return str(path)
 
 
-def _write_fipspo_ti_iteration_diagnostics(run_context, optimizer_key, iteration_records):
+def _write_fipspo_ti_iteration_diagnostics(run_context, optimizer_key, iteration_records, *, speed_only=False):
     diagnostics_dir = run_context.run_dir / "diagnostics"
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
     path = diagnostics_dir / f"{optimizer_key}_iterations.csv"
+    objective_fields = ("optimizer_propulsion_energy_mwh",) if speed_only else ("optimizer_estimated_cost", "evaluated_cost")
     fieldnames = [
         "iteration",
         "optimizer_key",
         "label",
         "path_generation",
-        "optimizer_estimated_cost",
-        "evaluated_cost",
+        *objective_fields,
         "optimizer_solve_time",
         "cumulative_solve_time",
         "solver_status",
-        "evaluator_feasible",
+        *(() if speed_only else ("evaluator_feasible",)),
         "selected_best",
         "failure_reason",
-        "solution_file",
+        *(() if speed_only else ("solution_file",)),
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -626,19 +648,22 @@ def _plot_fipspo_ti_iteration_diagnostics(
     save_plots=True,
     show_plots=False,
     plot_text_size="default",
+    speed_only=False,
 ):
     if not save_plots or not iteration_records:
         return None
     directory = run_context.plots_dir / "diagnostics"
     best_iteration = None if best_record is None else best_record.get("iteration")
+    objective_key = "optimizer_propulsion_energy_mwh" if speed_only else "evaluated_cost"
     return plot_iteration_objective(
         [record["iteration"] for record in iteration_records],
-        [record.get("evaluated_cost", np.nan) for record in iteration_records],
+        [record.get(objective_key, np.nan) for record in iteration_records],
         best_iteration=best_iteration,
         show=show_plots,
         directory=directory,
         filename=f"{optimizer_key}_iteration_objective",
         text_size=plot_text_size,
+        propulsion_energy=speed_only,
     )
 
 
@@ -779,7 +804,7 @@ def _resolve_optimizer_plan(args, run_toml_options):
     if selected_optimizer is not None:
         if selected_optimizer in _fixed_path_optimizer_ids_for_dimensions("1D"):
             resolved_dimensions = "1D"
-        elif selected_optimizer == JOPSPO_D:
+        elif selected_optimizer in {JOPSPO_D, JOPSPO_SEQ_D}:
             resolved_dimensions = "2D"
         else:
             resolved_dimensions = "both"
@@ -805,7 +830,9 @@ def _expected_optimizer_keys(args, run_toml_options):
     if selected_optimizer is None:
         fixed_optimizer_ids = _fixed_path_optimizer_ids_for_dimensions(resolved_dimensions)
     else:
-        fixed_optimizer_ids = [SPACS, GREEDY, FIPSPO_TI]
+        fixed_optimizer_ids = [SPACS, GREEDY]
+        if selected_optimizer != FIPSPO_SEQ_TI:
+            fixed_optimizer_ids.append(FIPSPO_TI)
         if (
             selected_optimizer in _fixed_path_optimizer_ids_for_dimensions(resolved_dimensions)
             and selected_optimizer not in fixed_optimizer_ids
@@ -824,10 +851,7 @@ def _expected_optimizer_keys(args, run_toml_options):
             keys.append(selected_optimizer)
         return keys
 
-    if resolved_dimensions in ("2D", "both"):
-        keys.append(JOPSPO_D)
-    if resolved_dimensions == "both":
-        keys.append(JOPSPO_C)
+    keys.extend(optimizer_id for optimizer_id, _ in _joint_path_optimizers_for_dimensions(resolved_dimensions))
     return keys
 
 
@@ -1477,8 +1501,6 @@ if __name__ == "__main__":
     spacs_label = optimizer_display_label(SPACS)
     greedy_label = optimizer_display_label(GREEDY)
     fipspo_ti_label = optimizer_display_label(FIPSPO_TI)
-    jopspo_d_label = optimizer_display_label(JOPSPO_D)
-    jopspo_c_label = optimizer_display_label(JOPSPO_C)
 
     log.progress("[RUN] Starting %s baseline", spacs_label)
     spacs = ShortestPathConstantSpeedController(
@@ -2134,14 +2156,16 @@ if __name__ == "__main__":
         # FiPSPo-TI continuous fixed-path preflight.
         # Run before any binary formulation so fixed-path issues fail fast.
         # ============================================================
-        run_iterative_fixed_path_optimizer(
-            FIPSPO_TI,
-            fipspo_ti_label,
-            FixedPathTrajectoryIndexedSpeedPowerOptimizer,
-            abort_if_no_solver_success=True,
-        )
+        if selected_optimizer != FIPSPO_SEQ_TI:
+            run_iterative_fixed_path_optimizer(
+                FIPSPO_TI,
+                fipspo_ti_label,
+                FixedPathTrajectoryIndexedSpeedPowerOptimizer,
+                abort_if_no_solver_success=True,
+            )
 
         for optimizer_id, runner_class in (
+            (FIPSPO_SEQ_TI, FixedPathSequentialTrajectoryIndexedSpeedPowerOptimizer),
             (FIPSPO_SA, FixedPathSpatiallyAveragedSpeedPowerOptimizer),
             (FIPSPO_SEQ_SA, FixedPathSequentialSpatiallyAveragedSpeedPowerOptimizer),
             (FIPSPO_ST, FixedPathSpaceTimeSpeedPowerOptimizer),
@@ -2173,14 +2197,43 @@ if __name__ == "__main__":
             runner.nc_sources = nc_sources
 
             log.progress("[RUN] Starting %s optimization", log_label)
-            relaxation_slack_report.attach(runner, optimizer_key)
+            speed_options = {}
+            if optimizer_id == FIPSPO_SEQ_TI:
+                speed_options = {
+                    "speed_iterations": fipspo_ti_iterations,
+                    "set_report_iteration": lambda iteration: relaxation_slack_report.attach(
+                        runner, optimizer_key, iteration=iteration,
+                    ),
+                }
+            else:
+                relaxation_slack_report.attach(runner, optimizer_key)
             ok = runner.optimize(
                 unit_commitment=unit_commitment and optimizer_id in {FIPSPO_ST, FIPSPO_SEQ_ST},
                 verbose=solver_verbose,
+                **speed_options,
             )
+            if optimizer_id == FIPSPO_SEQ_TI:
+                speed_records = [
+                    dict(record, optimizer_key=optimizer_key, path_generation=candidate.path_generation)
+                    for record in runner.speed_iteration_records
+                ]
+                best_record = next((record for record in speed_records if record["selected_best"]), None)
+                diagnostics_csv = _write_fipspo_ti_iteration_diagnostics(
+                    run_context, optimizer_key, speed_records, speed_only=True,
+                )
+                _plot_fipspo_ti_iteration_diagnostics(
+                    run_context, optimizer_key, speed_records, best_record=best_record,
+                    save_plots=save_plots, show_plots=show_plots, plot_text_size=plot_text_size,
+                    speed_only=True,
+                )
+                log.progress("[RUN] %s speed iteration diagnostics: %s", label, _run_relative_path(run_context, diagnostics_csv))
             if ok:
                 log.debug("%s optimization succeeded.", log_label)
                 _, evaluated_sol, _, _ = evaluate_solution(runner, log_label)
+                if optimizer_id == FIPSPO_SEQ_TI:
+                    evaluated_sol.fipspo_ti_iterations = fipspo_ti_iterations
+                    evaluated_sol.fipspo_ti_completed_iterations = len(speed_records)
+                    evaluated_sol.fipspo_ti_best_iteration = best_record["iteration"]
                 save_evaluated_solutions(
                     path_record(candidate, optimizer_id, label, evaluated_sol),
                 )
@@ -2205,72 +2258,14 @@ if __name__ == "__main__":
     for candidate in path_candidates:
         run_fixed_path_suite(candidate)
 
-    if (
-        (dimensions == "2D" or dimensions == "both")
-        and should_run_optimizer(JOPSPO_D)
-        and not optimizer_is_done(JOPSPO_D)
-    ):
-        optimizer = JointPathDiscreteSpeedPowerOptimizer(
-            wind_model          = set_wind_model_2D,
-            propulsion_model    = propulsion_model,
-            calm_model          = calm_model,
-            generator_models    = generatorModels,
-            map                 = map,
-            itinerary           = itinerary,
-            states              = states,
-            weather             = weather,
-            ship                = ship,
-            ref_speed           = ref_speed,
-            path_set_ids       = path.sol.set_sequence,)
-        optimizer.nc_sources = nc_sources
-
-        # Plot current position and destination
-        init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
-        optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
-        log.progress("[RUN] Starting %s optimization", jopspo_d_label)
-        relaxation_slack_report.attach(optimizer, JOPSPO_D)
-        ok = optimizer.optimize(
-            unit_commitment=unit_commitment,
-            ordered_sets = ordered_sets,
-            min_timestep = False,
-            enforce_adjacency=True,
-            restrict_to_base=False,
-            base_solution=spacs.sol,
-            base_set_radius=1,
-            verbose=solver_verbose,
-        )
-        if ok:
-            maybe_plot_sets_and_points(optimizer.sol.ship_pos, optimizer.map.set_ineq)
-            _, jopspo_d_eval_sol, _, _ = evaluate_solution(
-                optimizer,
-                jopspo_d_label,
-            )
-            save_evaluated_solutions(
-                primary_path_record(JOPSPO_D, jopspo_d_label, jopspo_d_eval_sol),
-            )
-            maybe_plot_solutions(
-                [optimizer.sol, jopspo_d_eval_sol],
-                [f"Convex {jopspo_d_label} solution", f"{jopspo_d_label} evaluated solution"],
-                benchmark_label=f"{jopspo_d_label} evaluated solution",
-                show=False,
-                subfolder=optimizer_vs_evaluated_variables_dir(JOPSPO_D),
-                map=optimizer.map,
-            )
-        else:
-            log.error("%s optimization failed.", jopspo_d_label)
-            jopspo_d_eval_sol = _failed_optimizer_summary(optimizer, jopspo_d_label)
-            save_evaluated_solutions(
-                primary_path_record(JOPSPO_D, jopspo_d_label, jopspo_d_eval_sol),
-            )
-
-    if (
-        dimensions == "both"
-        and should_run_optimizer(JOPSPO_C)
-        and not optimizer_is_done(JOPSPO_C)
-    ):
-        optimizer = JointPathContinuousSpeedPowerOptimizer(
+    for optimizer_id, runner_class in _joint_path_optimizers_for_dimensions(dimensions):
+        if not should_run_optimizer(optimizer_id) or optimizer_is_done(optimizer_id):
+            continue
+        label = optimizer_display_label(optimizer_id)
+        continuous = optimizer_id in {JOPSPO_C, JOPSPO_SEQ_C}
+        wind_options = dict(wind_model_nd=None, use_transition_wind_model=False) if continuous else {}
+        optimizer = runner_class(
             wind_model=set_wind_model_2D,
-            wind_model_nd=None,
             propulsion_model=propulsion_model,
             calm_model=calm_model,
             generator_models=generatorModels,
@@ -2281,15 +2276,15 @@ if __name__ == "__main__":
             ship=ship,
             ref_speed=ref_speed,
             path_set_ids=path.sol.set_sequence,
-            use_transition_wind_model=False,
+            **wind_options,
         )
         optimizer.nc_sources = nc_sources
 
         init_pos = np.array([optimizer.states.current_x_pos, optimizer.states.current_y_pos])
         optimizer.states.set_selection = point_in_sets(init_pos, optimizer.map.set_ineq)
 
-        log.progress("[RUN] Starting %s optimization", jopspo_c_label)
-        relaxation_slack_report.attach(optimizer, JOPSPO_C)
+        log.progress("[RUN] Starting %s optimization", label)
+        relaxation_slack_report.attach(optimizer, optimizer_id)
         ok = optimizer.optimize(
             unit_commitment=unit_commitment,
             ordered_sets=ordered_sets,
@@ -2298,41 +2293,41 @@ if __name__ == "__main__":
             restrict_to_base=False,
             base_solution=spacs.sol,
             base_set_radius=1,
-            use_transition_wind_model=False,
             verbose=solver_verbose,
         )
         if ok:
             maybe_plot_sets_and_points(optimizer.sol.ship_pos, optimizer.map.set_ineq)
-            _, jopspo_c_eval_sol, _, _ = evaluate_solution(
+            _, evaluated_sol, _, _ = evaluate_solution(
                 optimizer,
-                jopspo_c_label,
+                label,
             )
             save_evaluated_solutions(
-                primary_path_record(JOPSPO_C, jopspo_c_label, jopspo_c_eval_sol),
+                primary_path_record(optimizer_id, label, evaluated_sol),
             )
-            for name in [
-                "prop_power",
-                "wind_resistance",
-                "calm_water_resistance",
-                "total_resistance",
-                "speed_rel_water_mag",
-            ]:
-                log.debug("%s", name)
-                log.debug("  optimizer: %s", np.asarray(optimizer.sol.__dict__[name]).shape)
-                log.debug("  evaluator: %s", np.asarray(jopspo_c_eval_sol.__dict__[name]).shape)
+            if continuous:
+                for name in [
+                    "prop_power",
+                    "wind_resistance",
+                    "calm_water_resistance",
+                    "total_resistance",
+                    "speed_rel_water_mag",
+                ]:
+                    log.debug("%s", name)
+                    log.debug("  optimizer: %s", np.asarray(optimizer.sol.__dict__[name]).shape)
+                    log.debug("  evaluator: %s", np.asarray(evaluated_sol.__dict__[name]).shape)
             maybe_plot_solutions(
-                [optimizer.sol, jopspo_c_eval_sol],
-                [f"Convex {jopspo_c_label} solution", f"{jopspo_c_label} evaluated solution"],
-                benchmark_label=f"{jopspo_c_label} evaluated solution",
+                [optimizer.sol, evaluated_sol],
+                [f"Convex {label} solution", f"{label} evaluated solution"],
+                benchmark_label=f"{label} evaluated solution",
                 show=False,
-                subfolder=optimizer_vs_evaluated_variables_dir(JOPSPO_C),
+                subfolder=optimizer_vs_evaluated_variables_dir(optimizer_id),
                 map=optimizer.map,
             )
         else:
-            log.error("%s optimization failed.", jopspo_c_label)
-            failed_sol = _failed_optimizer_summary(optimizer, jopspo_c_label)
+            log.error("%s optimization failed.", label)
+            failed_sol = _failed_optimizer_summary(optimizer, label)
             save_evaluated_solutions(
-                primary_path_record(JOPSPO_C, jopspo_c_label, failed_sol),
+                primary_path_record(optimizer_id, label, failed_sol),
             )
 
     available_comparison = [

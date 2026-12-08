@@ -16,7 +16,7 @@ scenarios = ["jan01_synthetic_storm"]
 scope = "case"
 
 [fit_range]
-lower_speed_factor = 0.50
+lower_speed_factor = 0.4
 upper_speed_factor = 1.15
 lower_res_factor = 0.5
 upper_res_factor = 1.2

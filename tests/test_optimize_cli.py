@@ -10,9 +10,13 @@ from lib.optimizer_names import (
     FIPSPO_SA,
     FIPSPO_SEQ_SA,
     FIPSPO_SEQ_ST,
+    FIPSPO_SEQ_TI,
     FIPSPO_ST,
     FIPSPO_TI,
     JOPSPO_C,
+    JOPSPO_D,
+    JOPSPO_SEQ_C,
+    JOPSPO_SEQ_D,
     canonicalize_optimizer_label,
 )
 from optimize import (
@@ -161,12 +165,33 @@ def test_default_expected_optimizers_include_sequential_benchmarks():
     keys = _expected_optimizer_keys(args, {})
 
     start = keys.index(FIPSPO_TI)
-    assert keys[start : start + 5] == [FIPSPO_TI, FIPSPO_SA, FIPSPO_SEQ_SA, FIPSPO_ST, FIPSPO_SEQ_ST]
+    assert keys[start : start + 6] == [FIPSPO_TI, FIPSPO_SEQ_TI, FIPSPO_SA, FIPSPO_SEQ_SA, FIPSPO_ST, FIPSPO_SEQ_ST]
+
+
+def test_selected_sequential_ti_runs_without_joint_ti():
+    args = _parse_args(["--case", "cases/test", "--optimizer", "FiPSPo-Seq-TI"])
+
+    assert args.optimizer == FIPSPO_SEQ_TI
+    assert _expected_optimizer_keys(args, {"dimensions": "2D"}) == ["spacs", "greedy", FIPSPO_SEQ_TI]
+
+
+@pytest.mark.parametrize("dimensions, expected", [
+    ("1D", []),
+    ("2D", [JOPSPO_D, JOPSPO_SEQ_D]),
+    ("both", [JOPSPO_D, JOPSPO_SEQ_D, JOPSPO_C, JOPSPO_SEQ_C]),
+])
+def test_default_joint_path_optimizer_suites_include_matching_sequential_variants(dimensions, expected):
+    args = _parse_args(["--case", "cases/test"])
+    keys = _expected_optimizer_keys(args, {"dimensions": dimensions})
+
+    assert [key for key in keys if key.startswith("jopspo_")] == expected
 
 
 @pytest.mark.parametrize("label, optimizer_id", [
     ("FiPSPo-Seq-SA", FIPSPO_SEQ_SA),
     ("FiPSPo-Seq-ST", FIPSPO_SEQ_ST),
+    ("JoPSPo-Seq-D", JOPSPO_SEQ_D),
+    ("JoPSPo-Seq-C", JOPSPO_SEQ_C),
 ])
 def test_sequential_optimizer_can_be_selected_for_a_2d_case(label, optimizer_id):
     args = _parse_args(["--case", "cases/test", "--optimizer", label])
